@@ -14,7 +14,54 @@ permissions:
   contents: write
 
 jobs:
+  # 1.1.1 发布已在本机验收的原始字节，不以云端重新编译的版本替换。
+  publish-verified-111:
+    if: (inputs.tag_name || github.ref_name) == 'v1.1.1'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v1.1.1
+          persist-credentials: false
+      - name: Verify original ZIP and extract the tested Windows EXE
+        shell: python
+        run: |
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          source = Path('release/桌面待办浮窗-v1.1.1-本地体验包.zip')
+          notes = Path('release/v1.1.1.md').read_text(encoding='utf-8')
+          expected_zip = 'ce6db00b5910dc19912a43a3efe9210d657d60d1a4b4e18cb60911318441f7fb'
+          expected_exe = '70f641729b3bce38512d40f7de9e1b736766a8fcc18a870c84014b3e66acdf63'
+          archive = source.read_bytes()
+          if sha256(archive).hexdigest() != expected_zip:
+              raise ValueError('ZIP 校验失败')
+          with ZipFile(source) as z:
+              if sorted(z.namelist()) != sorted(['桌面待办浮窗.exe', 'SHA256.txt', '使用说明.md']) or z.testzip():
+                  raise ValueError('压缩包清单或完整性校验失败')
+              binary = z.read('桌面待办浮窗.exe')
+          if sha256(binary).hexdigest() != expected_exe or expected_exe not in notes or expected_zip not in notes:
+              raise ValueError('程序或发布说明中的校验值不匹配')
+          out = Path('release_assets')
+          out.mkdir()
+          (out / 'AppleGlassTodo-Windows-x64.exe').write_bytes(binary)
+          (out / 'AppleGlassTodo-Windows-x64.zip').write_bytes(archive)
+      - name: Publish verified v1.1.1 with Chinese release notes
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.1.1
+          name: 桌面待办浮窗 v1.1.1 · 草稿保护、复盘隐私与性能优化
+          body_path: release/v1.1.1.md
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: |
+            release_assets/AppleGlassTodo-Windows-x64.exe
+            release_assets/AppleGlassTodo-Windows-x64.zip
+
   build-windows:
+    if: (inputs.tag_name || github.ref_name) != 'v1.1.1'
     runs-on: windows-latest
     env:
       PYTHONUTF8: "1"
