@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+
+# PyInstaller build artifacts & binaries (upload EXE to GitHub Releases instead)
+build/
+dist/
+*.spec
+*.exe
+
+# Local personal SQLite database & logs
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
