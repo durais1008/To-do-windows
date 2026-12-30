@@ -79,6 +79,10 @@ if IS_WINDOWS:
         ctypes.POINTER(ULONG_PTR),
     ]
     user32.SendMessageTimeoutW.restype = LONG_PTR
+    gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
+    gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
+    gdi32.DeleteObject.argtypes = [wintypes.HANDLE]
+    gdi32.DeleteObject.restype = wintypes.BOOL
     user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
     user32.SetWindowRgn.restype = ctypes.c_int
     user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
@@ -335,7 +339,8 @@ def embed_lwa_child_below_icons(
     user32.SetWindowLongPtrW(child_hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TOOLWINDOW)
 
     alpha_byte = max(64, min(255, int(round(opacity * 255))))
-    user32.SetLayeredWindowAttributes(child_hwnd, 0, alpha_byte, LWA_ALPHA)
+    if not user32.SetLayeredWindowAttributes(child_hwnd, 0, alpha_byte, LWA_ALPHA):
+        return False, 0
 
     st = user32.GetWindowLongPtrW(child_hwnd, GWL_STYLE)
     user32.SetWindowLongPtrW(child_hwnd, GWL_STYLE, (st & ~WS_POPUP) | WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS)
@@ -343,6 +348,8 @@ def embed_lwa_child_below_icons(
     cur_anc = int(user32.GetAncestor(child_hwnd, GA_PARENT) or 0)
     if cur_anc != target_parent:
         user32.SetParent(child_hwnd, target_parent)
+        if user32.GetAncestor(child_hwnd, GA_PARENT) != target_parent:
+            return False, 0
 
     cx, cy = screen_to_parent_client(target_parent, x_px, y_px)
 
@@ -354,7 +361,8 @@ def embed_lwa_child_below_icons(
     flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_FRAMECHANGED
     # 1px DWM surface-commit nudge guarantees Win11 24H2/25H2 Progman composites the child immediately
     user32.SetWindowPos(child_hwnd, insert_after, cx, cy, max(1, w_px + 1), max(1, h_px), flags)
-    user32.SetWindowPos(child_hwnd, insert_after, cx, cy, max(1, w_px), max(1, h_px), SWP_SHOWWINDOW | SWP_NOACTIVATE)
+    if not user32.SetWindowPos(child_hwnd, insert_after, cx, cy, max(1, w_px), max(1, h_px), SWP_SHOWWINDOW | SWP_NOACTIVATE):
+        return False, 0
     user32.InvalidateRect(child_hwnd, None, True)
     user32.UpdateWindow(child_hwnd)
     return True, target_parent

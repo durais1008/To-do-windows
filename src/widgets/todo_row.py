@@ -125,10 +125,13 @@ class EditTodoDialog(FramelessGlassWindow):
         root.addWidget(ts_label)
 
         btn_row = QHBoxLayout()
+        self.status_lbl = QLabel('')
+        self.status_lbl.setStyleSheet(f'color:{palette.text_secondary};font-size:11px;')
+        btn_row.addWidget(self.status_lbl)
         btn_row.addStretch()
-        cancel_btn = QPushButton("取消")
-        cancel_btn.setObjectName("SoftBtn")
-        cancel_btn.clicked.connect(self.close)
+        cancel_btn = QPushButton('放弃草稿')
+        cancel_btn.setObjectName('SoftBtn')
+        cancel_btn.clicked.connect(self._discard)
         save_btn = QPushButton("保存修改")
         save_btn.setObjectName("PrimaryBtn")
         save_btn.clicked.connect(self._on_save)
@@ -136,9 +139,55 @@ class EditTodoDialog(FramelessGlassWindow):
         btn_row.addWidget(save_btn)
         root.addLayout(btn_row)
 
+    def bind_service(self, service):
+        self._service = service
+        self._base, changes = service.drafts.restore_fields('detail', self._item)
+        # 恢复时，未改动的字段显示最新值。仅保留草稿字段的原始比较基准。
+        from dataclasses import replace
+        self._base = replace(self._item, **{k: getattr(self._base, k) for k in changes})
+        self.title_input.setText(changes.get('title', self._item.title))
+        self.note_edit.setPlainText(changes.get('note', self._item.note))
+        self.cat_drop.set_current_text(changes.get('category', self._item.category))
+        self.prio_drop.set_current_index(self.prio_drop.find_data(changes.get('priority', self._item.priority)))
+        self._resolved = False
+        for signal in (self.title_input.textChanged, self.note_edit.textChanged,
+                       self.cat_drop.current_changed, self.prio_drop.current_changed):
+            signal.connect(self._stage)
+        self.status_lbl.setText('已找回草稿' if changes else '关闭保留草稿')
+
+    def fields(self):
+        return dict(title=self.title_input.text(), note=self.note_edit.toPlainText(),
+                    category=self.cat_drop.current_text(), priority=int(self.prio_drop.current_data()))
+
+    def _stage(self, *_):
+        if not self._resolved:
+            self._service.drafts.save_fields('detail', self._base, self.fields())
+            self.status_lbl.setText('关闭保留草稿')
+
+    def _discard(self):
+        if hasattr(self, '_service') and not self._service.drafts.clear('detail:' + self._item.uid):
+            return
+        self._resolved = True
+        self.close()
+
+    def closeEvent(self, event):
+        if hasattr(self, '_service') and not self._resolved and not self._service.drafts.flush():
+            self.status_lbl.setText('草稿写入失败，请重试')
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
+            return
+        super().keyPressEvent(event)
+
     def _on_save(self) -> None:
         new_title = self.title_input.text().strip()
         if not new_title:
+            self.status_lbl.setText('请填写标题')
+            self.title_input.setFocus()
             return
         self.saved.emit(
             self._item.id,
@@ -147,7 +196,6 @@ class EditTodoDialog(FramelessGlassWindow):
             self.cat_drop.current_text(),
             int(self.prio_drop.current_data()),
         )
-        self.close()
 
 
 class TodoRowWidget(QFrame):
@@ -183,11 +231,13 @@ class TodoRowWidget(QFrame):
         self._build_ui()
 
     def minimumSizeHint(self):
-        return self.sizeHint()
+        hint = super().minimumSizeHint()
+        hint.setWidth(0)
+        return hint
 
     def _build_ui(self) -> None:
         p = self._palette
-        is_done = self.item.status in ("completed", "archived")
+        is_done = self.item.is_completed
 
         root = QHBoxLayout(self)
         root.setContentsMargins(11, 9 if not self._compact else 7, 10, 9 if not self._compact else 7)
@@ -274,8 +324,9 @@ class TodoRowWidget(QFrame):
             + (f"\n完成时间: {self.item.completed_at}" if self.item.completed_at else "")
             + (f"\n归档时间: {self.item.archived_at}" if self.item.archived_at else "")
         )
-        meta_row.addWidget(time_lbl)
-        meta_row.addStretch()
+        time_lbl.setWordWrap(True)
+        time_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        meta_row.addWidget(time_lbl, 1)
         center.addLayout(meta_row)
 
         root.addLayout(center, 1)
@@ -326,11 +377,29 @@ class TodoRowWidget(QFrame):
 
         root.addWidget(self.action_bar, 0)
 
+    def bind_service(self, service):
+        self._service = service
+        self.inline_edit.textChanged.connect(self._stage_inline)
+        self.inline_edit.installEventFilter(self)
+        self._draft_key = 'inline:' + self.item.uid
+        if service.drafts.read(self._draft_key):
+            self.title_label.setToolTip('有未提交的标题草稿，双击继续编辑')
+
+    def _stage_inline(self, text):
+        if self._editing_inline and hasattr(self, '_service'):
+            self._service.drafts.save_fields('inline', self._inline_base, {'title': text})
+
+    def eventFilter(self, obj, event):
+        if (obj is self.inline_edit and event.type() == event.Type.KeyPress
+                and event.key() == Qt.Key.Key_Escape):
+            if self._service.drafts.clear(self._draft_key):
+                self._end_edit()
+            return True
+        return super().eventFilter(obj, event)
+
     def _on_check_clicked(self) -> None:
-        will_be_checked = self.item.status == "active"
-        self.check_btn.set_state(will_be_checked, self.item.priority, self._palette, animate=True)
-        # Brief 130ms beat so user enjoys the crisp spring checkmark animation before row moves
-        QTimer.singleShot(135, lambda: self.toggle_requested.emit(self.item.id))
+        # 只由写入后的行状态决定是否打勾，写入失败时保留原画面。
+        self.toggle_requested.emit(self.item.id)
 
     def _fade_actions(self, target: float) -> None:
         self._action_anim.stop()
@@ -356,27 +425,52 @@ class TodoRowWidget(QFrame):
         super().mouseDoubleClickEvent(event)
 
     def _start_inline_edit(self) -> None:
-        self._editing_inline = True
-        self.title_label.setVisible(False)
+        if self._editing_inline:
+            return
+        self._inline_base, pending = (self._service.drafts.restore_fields('inline', self.item)
+                                      if hasattr(self, '_service') else (self.item, {}))
+        self.title_label.hide()
         self._fade_actions(0.0)
-        self.inline_edit.setText(self.item.title)
-        self.inline_edit.setVisible(True)
+        self.inline_edit.setText(pending.get('title', self.item.title))
+        self._editing_inline = True
+        self.inline_edit.show()
         self.inline_edit.setFocus()
         self.inline_edit.selectAll()
 
-    def _commit_inline_edit(self) -> None:
-        if not self._editing_inline:
-            return
-        new_text = self.inline_edit.text().strip()
+    def _end_edit(self):
         self._editing_inline = False
-        self.inline_edit.setVisible(False)
-        self.title_label.setVisible(True)
-        if new_text and new_text != self.item.title:
-            self.inline_renamed.emit(self.item.id, new_text)
+        self.inline_edit.hide()
+        self.title_label.show()
+
+    def _commit_inline_edit(self) -> None:
+        if not self._editing_inline or getattr(self, '_committing', False):
+            return
+        text = self.inline_edit.text().strip()
+        if not text:
+            self.inline_edit.setPlaceholderText('标题不能为空，Esc 放弃')
+            return
+        if not hasattr(self, '_service'):
+            self._end_edit()
+            if text != self.item.title:
+                self.inline_renamed.emit(self.item.id, text)
+            return
+        self._committing = True
+        try:
+            if text == self.item.title:
+                if self._service.drafts.clear(self._draft_key):
+                    self._end_edit()
+                return
+            if self._service.update(self.item.id, title=text, base=self._inline_base, draft_key=self._draft_key):
+                self._end_edit()
+            else:
+                self.inline_edit.setToolTip('未提交。回车重试，Esc 放弃草稿')
+        finally:
+            self._committing = False
 
     def _finish_inline_edit(self) -> None:
-        if self._editing_inline:
-            self._commit_inline_edit()
+        if self._editing_inline and not getattr(self, '_committing', False):
+            if self.isVisible() and self.inline_edit.isVisible() and not self.inline_edit.hasFocus():
+                self._commit_inline_edit()
 
     def _show_context_menu(self, pos) -> None:
         menu = QMenu(self)
@@ -395,13 +489,13 @@ class TodoRowWidget(QFrame):
         menu.addSeparator()
         prio_menu = menu.addMenu("设置优先级")
         for k, label in PRIORITY_LABELS.items():
-            a = QAction(f"{'✓ ' if self.item.priority == k else '   '}{label}", self)
+            a = QAction(f"{'✓ ' if self.item.priority == k else '   '}{label}", prio_menu)
             a.triggered.connect(lambda checked=False, pv=k: self.priority_changed.emit(self.item.id, pv))
             prio_menu.addAction(a)
 
         cat_menu = menu.addMenu("修改分类")
         for cat in CATEGORIES:
-            a = QAction(f"{'✓ ' if self.item.category == cat else '   '}{cat}", self)
+            a = QAction(f"{'✓ ' if self.item.category == cat else '   '}{cat}", cat_menu)
             a.triggered.connect(lambda checked=False, cv=cat: self.category_changed.emit(self.item.id, cv))
             cat_menu.addAction(a)
 
@@ -410,3 +504,4 @@ class TodoRowWidget(QFrame):
         act_del.triggered.connect(lambda: self.delete_requested.emit(self.item.id))
 
         menu.exec(self.mapToGlobal(pos))
+        menu.deleteLater()

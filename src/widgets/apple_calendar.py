@@ -185,7 +185,7 @@ class _CalendarGrid(QWidget):
                 if info:
                     parts = [key]
                     if info["total"] > 0:
-                        parts.append(f"共 {info['total']} 项（已完成/归档 {info['finished']} 项）")
+                        parts.append(f"共 {info['total']} 项（当天完成 {info['finished']} 项）")
                     if info["has_note"]:
                         parts.append("含复盘心得")
                     QToolTip.showText(event.globalPosition().toPoint(), " · ".join(parts), self)

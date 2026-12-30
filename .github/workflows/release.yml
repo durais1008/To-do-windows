@@ -7,9 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "手动发布版本号（例如 v1.0.0）"
+        description: "手动发布版本号（须匹配 src/__init__.py，前缀 v）"
         required: true
-        default: "v1.0.0"
 
 permissions:
   contents: write
@@ -37,18 +36,21 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Run database unit tests
+      - name: Validate version, test, package and verify
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
         run: |
-          python -m unittest tests.test_core.TestTodoDatabase -v
-
-      - name: Build standalone Windows EXE
-        shell: pwsh
-        run: |
+          $version = python -c "from src import __version__; print('v' + __version__)"
+          if ($env:RELEASE_TAG -ne $version) { throw '发布标签与源码版本不一致' }
           python build_exe.py
-          New-Item -ItemType Directory -Force -Path release_assets | Out-Null
-          Copy-Item "dist/桌面待办浮窗.exe" "release_assets/AppleGlassTodo-Windows-x64.exe"
-          Compress-Archive -Path "dist/桌面待办浮窗.exe", "README.md" -DestinationPath "release_assets/AppleGlassTodo-Windows-x64.zip" -Force
+          if ($LASTEXITCODE -ne 0) { throw '构建或离屏自检失败' }
+          New-Item -ItemType Directory -Path release_assets | Out-Null
+          $exe = "dist/$version/桌面待办浮窗.exe"
+          $copy = "release_assets/AppleGlassTodo-Windows-x64.exe"
+          Copy-Item $exe $copy
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash $copy).Hash) { throw '复制校验失败' }
+          Compress-Archive -Path $exe, "dist/$version/SHA256.txt", "README.md" -DestinationPath "release_assets/AppleGlassTodo-Windows-x64.zip"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

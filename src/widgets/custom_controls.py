@@ -519,7 +519,7 @@ class AppleDropdownPopup(QWidget):
 
         if self._anim_group:
             self._anim_group.stop()
-        grp = QParallelAnimationGroup(self)
+        grp = QParallelAnimationGroup()
 
         pos_anim = QPropertyAnimation(self, b"pos", grp)
         pos_anim.setDuration(190)
@@ -982,7 +982,12 @@ class _SlideTransitionOverlay(QWidget):
         self._anim = QPropertyAnimation(self, b"progress", self)
         self._anim.setDuration(220)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim.finished.connect(self.hide)
+        self._anim.finished.connect(self._release_snapshots)
+
+    def _release_snapshots(self):
+        self.hide()
+        self._old_pix = QPixmap()
+        self._new_pix = QPixmap()
 
     def _get_progress(self) -> float:
         return self._progress
@@ -1114,7 +1119,7 @@ class FramelessGlassWindow(QWidget):
             self._fade_anim.stop()
         self.setWindowOpacity(0.0)
         self.show()
-        anim = QPropertyAnimation(self, b"windowOpacity", self)
+        anim = QPropertyAnimation(self, b"windowOpacity")
         anim.setDuration(duration)
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)

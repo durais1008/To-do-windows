@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import shutil
+import os
 import struct
 import subprocess
 import sys
@@ -84,11 +84,20 @@ def generate_multi_res_ico(out_path: Path) -> None:
 
 
 def build_exe() -> Path:
-    generate_multi_res_ico(ICO_PATH)
+    if not ICO_PATH.exists():
+        generate_multi_res_ico(ICO_PATH)
 
-    python_exe = ROOT / ".venv" / "Scripts" / "python.exe"
-    if not python_exe.exists():
-        python_exe = Path(sys.executable)
+    import runpy
+    import hashlib
+    import tempfile
+    version = runpy.run_path(str(ROOT / 'src' / '__init__.py'))['__version__']
+    destination = ROOT / 'dist' / ('v' + version)
+    if destination.exists():
+        raise FileExistsError(f'该版本目录已存在，请保留原包并更换版本号：{destination}')
+    python_exe = Path(sys.executable)
+    env = {**os.environ, 'QT_QPA_PLATFORM': 'offscreen', 'TODO_LIVE_DESKTOP': '0', 'PYTHONDONTWRITEBYTECODE': '1'}
+    subprocess.run([str(python_exe), '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_*.py'],
+                   cwd=ROOT, env=env, check=True)
 
     excludes = [
         "PyQt6.QtWebEngineCore",
@@ -115,6 +124,7 @@ def build_exe() -> Path:
         "PyQt6.QtTest",
         "tkinter",
         "unittest",
+        "psutil",
         "pydoc",
     ]
 
@@ -129,22 +139,29 @@ def build_exe() -> Path:
         f"--name={EXE_NAME}",
         f"--icon={ICO_PATH}",
     ]
-    for mod in excludes:
-        cmd.append(f"--exclude-module={mod}")
-    cmd.append(str(ROOT / "main.py"))
-
-    print("[build] Running:", " ".join(cmd))
-    subprocess.run(cmd, cwd=str(ROOT), check=True)
-
-    dist_exe = ROOT / "dist" / f"{EXE_NAME}.exe"
-    if not dist_exe.exists():
-        raise FileNotFoundError(f"Expected output missing: {dist_exe}")
-
-    root_exe = ROOT / f"{EXE_NAME}.exe"
-    shutil.copy2(dist_exe, root_exe)
-    size_mb = root_exe.stat().st_size / (1024 * 1024)
-    print(f"[build] Standalone EXE ready: {root_exe} ({size_mb:.1f} MB)")
-    return root_exe
+    temp_dir = Path(os.environ['TODO_BUILD_TEMP']) if 'TODO_BUILD_TEMP' in os.environ else None
+    # 构建与离屏自检在临时目录进行，检查成功才把同卷目录发布为该版本。
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=temp_dir or destination.parent) as work:
+        stage = Path(work) / 'output'
+        cmd += ['--distpath', str(stage), '--workpath', str(Path(work) / 'build'),
+                '--specpath', work, '--log-level', 'WARN']
+        for mod in excludes:
+            cmd.append(f'--exclude-module={mod}')
+        cmd.append(str(ROOT / 'main.py'))
+        subprocess.run(cmd, cwd=str(ROOT), check=True, env=env)
+        binary = stage / f'{EXE_NAME}.exe'
+        subprocess.run([str(binary), '--offline-self-test'], cwd=work, check=True, env=env, timeout=90)
+        with binary.open('rb') as src:
+            digest = hashlib.file_digest(src, 'sha256').hexdigest()
+        (stage / 'SHA256.txt').write_text(f'{digest}  {binary.name}\n', encoding='utf-8')
+        stage.rename(destination)
+    dist_exe = destination / binary.name
+    with dist_exe.open('rb') as src:
+        if hashlib.file_digest(src, 'sha256').hexdigest() != digest:
+            raise RuntimeError('构建产物校验失败')
+    print(f'Windows {version}: {dist_exe.stat().st_size / (1024 * 1024):.1f} MiB, SHA256={digest}')
+    return dist_exe
 
 
 if __name__ == "__main__":

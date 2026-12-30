@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import tempfile
 import time
@@ -93,7 +94,7 @@ class TestTodoDatabase(unittest.TestCase):
         self.assertEqual(info["finished"], 1)
         self.assertTrue(info["has_note"])
 
-        md = self.db.export_review_markdown(range_label="测试复盘", reflection_key=t1.created_date())
+        md = self.db.export_review_markdown(range_label="测试复盘", reflection_key=t1.created_date(), include_reflection=True)
         self.assertIn("设计 Apple 玻璃 UI", md)
         self.assertIn("今天专注度很高！", md)
 
@@ -128,6 +129,7 @@ class TestWin32LayerAndMirror(unittest.TestCase):
         self.assertTrue(mods & 0x0002)
         self.assertTrue(mods & 0x0001)
 
+    @unittest.skipUnless(os.getenv('TODO_LIVE_DESKTOP') == '1' and os.getenv('QT_QPA_PLATFORM') == 'windows', '仅在获得当次许可后单独运行真实桌面测试')
     def test_shell_discovery(self) -> None:
         if not IS_WINDOWS:
             self.skipTest("Windows only")
@@ -135,6 +137,7 @@ class TestWin32LayerAndMirror(unittest.TestCase):
         self.assertNotEqual(handles.progman, 0)
         self.assertNotEqual(handles.defview, 0)
 
+    @unittest.skipUnless(os.getenv('TODO_LIVE_DESKTOP') == '1' and os.getenv('QT_QPA_PLATFORM') == 'windows', '仅在获得当次许可后单独运行真实桌面测试')
     def test_live_below_icons_and_recovery_pixels(self) -> None:
         """Verify below_icons renders visibly inside Progman AND returning to above_icons/topmost stays 100% intact."""
         if not IS_WINDOWS:
@@ -173,6 +176,12 @@ class TestWin32LayerAndMirror(unittest.TestCase):
                 self.assertEqual(win._layer_ctrl.current_mode, "topmost")
                 self.assertEqual(int(user32.GetAncestor(main_hwnd, GA_PARENT) or 0), desktop)
                 self.assertTrue(win.isVisible())
+                # 只给本测试的窗口发送热键消息，不向其他程序模拟按键。
+                win._hide_to_tray()
+                self.assertFalse(win.isVisible())
+                self.assertTrue(user32.PostMessageW(ctypes.c_void_p(main_hwnd), 0x0312, 0x544F, 0))
+                pump(230)
+                self.assertTrue(win.isVisible())
 
                 # 2. Switch to below_icons -> mirror MUST be embedded right behind SHELLDLL_DefView AND visible!
                 win._set_layer_preset(False, "below_icons")
@@ -194,6 +203,15 @@ class TestWin32LayerAndMirror(unittest.TestCase):
                 self.assertEqual(own_px[0], 1)
                 self.assertNotEqual(own_px[1:], (0, 0, 0), "Mirror surface must not be blank!")
 
+                # 主动隐藏不是镜像丢失。跨过两次原检查周期后仍应保持隐藏。
+                win._hide_to_tray()
+                pump(10200)
+                self.assertFalse(win._desktop_mirror.isVisible())
+                self.assertFalse(win.isVisible())
+                self.assertFalse(win._watchdog_timer.isActive())
+                win._toggle_show_hide()
+                pump(260)
+                self.assertTrue(win._desktop_mirror.isVisible())
                 # 3. Switch back to above_icons -> main window returns intact & owned by desktop host
                 win._set_layer_preset(False, "above_icons")
                 pump(260)

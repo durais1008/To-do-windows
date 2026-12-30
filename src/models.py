@@ -73,6 +73,17 @@ class TodoItem:
     completed_at: Optional[str] = None
     archived_at: Optional[str] = None
     sort_order: int = 0
+    deleted_at: Optional[str] = None
+    uid: str = ''
+    revision: int = 1
+
+    @property
+    def is_completed(self) -> bool:
+        return self.completed_at is not None or self.status == 'completed'
+
+    @property
+    def is_archived(self) -> bool:
+        return self.archived_at is not None or self.status == 'archived'
 
     def duration_seconds(self) -> Optional[float]:
         start = parse_dt(self.created_at)

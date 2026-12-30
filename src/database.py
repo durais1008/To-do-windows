@@ -1,551 +1,322 @@
-"""SQLite persistence layer for todos, archiving, retrospective reviews, and settings.
-
-Architecture inspired by local-first desktop todo widgets such as
-alanfloyd-dev/desktop-todo-widget (strict separation between UI and SQLite).
-"""
-
+"""待办与设置的 SQLite 存储。所有状态写入与对应事件在同一事务提交。"""
 from __future__ import annotations
 
 import json
 import sqlite3
 import threading
-from collections import defaultdict
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
 
-from .models import (
-    TIME_FMT,
-    AppSettings,
-    PRIORITY_LABELS,
-    ReviewNote,
-    TodoItem,
-    format_duration,
-    now_str,
-)
+from . import storage_maintenance as storage
+from .models import AppSettings, TodoItem, ReviewNote, now_str, TIME_FMT
+from .review import ReviewMixin
 
 
-class TodoDatabase:
-    """Thread-safe SQLite repository with WAL journaling."""
+from uuid import uuid4
 
+
+class EditConflict(ValueError):
+    """当前任务与编辑前的快照存在不能自动合并的差异。"""
+
+
+class TodoDatabase(ReviewMixin):
     def __init__(self, db_path: Path | str):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._init_schema()
+        try:
+            storage.initialize(self._conn, self.db_path)
+        except Exception:
+            self._conn.close()
+            raise
+        self._snapshot_changes = self._conn.total_changes
 
-    def _init_schema(self) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA foreign_keys=ON;")
-            self._conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS todos (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL,
-                    note TEXT NOT NULL DEFAULT '',
-                    category TEXT NOT NULL DEFAULT '默认',
-                    priority INTEGER NOT NULL DEFAULT 0,
-                    status TEXT NOT NULL DEFAULT 'active',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    completed_at TEXT,
-                    archived_at TEXT,
-                    sort_order INTEGER NOT NULL DEFAULT 0
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_todos_status ON todos(status);
-                CREATE INDEX IF NOT EXISTS idx_todos_created_at ON todos(created_at);
-                CREATE INDEX IF NOT EXISTS idx_todos_archived_at ON todos(archived_at);
-
-                CREATE TABLE IF NOT EXISTS review_notes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    period_type TEXT NOT NULL,
-                    period_key TEXT NOT NULL,
-                    reflection TEXT NOT NULL DEFAULT '',
-                    updated_at TEXT NOT NULL,
-                    UNIQUE(period_type, period_key)
-                );
-
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-                """
-            )
-
-    def close(self) -> None:
+    def close(self):
         with self._lock:
             self._conn.close()
 
+    def backup(self) -> Path:
+        with self._lock:
+            return storage.backup(self._conn, self.db_path)
+
+    def auto_backup(self):
+        with self._lock:
+            if self.db_path == Path(':memory:') or self._snapshot_changes == self._conn.total_changes:
+                return None
+            result = storage.auto_backup(self._conn, self.db_path)
+            if result:
+                self._snapshot_changes = self._conn.total_changes
+            return result
+
+    def restore_backup(self, source: Path) -> Path:
+        with self._lock:
+            path = storage.restore(self._conn, self.db_path, source)
+            self._snapshot_changes = self._conn.total_changes
+            return path
+
     @staticmethod
     def _row_to_todo(row: sqlite3.Row) -> TodoItem:
-        return TodoItem(
-            id=row["id"],
-            title=row["title"],
-            note=row["note"],
-            category=row["category"],
-            priority=row["priority"],
-            status=row["status"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-            completed_at=row["completed_at"],
-            archived_at=row["archived_at"],
-            sort_order=row["sort_order"],
-        )
+        return TodoItem(**{key: row[key] for key in TodoItem.__dataclass_fields__})
 
-    # ------------------------------------------------------------------
-    # CRUD & Lifecycle Operations
-    # ------------------------------------------------------------------
-    def add_todo(
-        self,
-        title: str,
-        note: str = "",
-        category: str = "默认",
-        priority: int = 0,
-    ) -> TodoItem:
-        clean_title = title.strip()
-        if not clean_title:
-            raise ValueError("待办内容不能为空")
-        ts = now_str()
-        with self._lock, self._conn:
-            cur = self._conn.execute(
-                """
-                INSERT INTO todos (title, note, category, priority, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'active', ?, ?)
-                """,
-                (clean_title, note.strip(), category or "默认", int(priority), ts, ts),
-            )
-            todo_id = cur.lastrowid
-            row = self._conn.execute("SELECT * FROM todos WHERE id = ?", (todo_id,)).fetchone()
-            return self._row_to_todo(row)
-
-    def get_todo(self, todo_id: int) -> Optional[TodoItem]:
+    def get_todo(self, todo_id: int) -> TodoItem | None:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM todos WHERE id = ?", (todo_id,)).fetchone()
+            row = self._conn.execute('SELECT * FROM todos WHERE id=? AND deleted_at IS NULL', (todo_id,)).fetchone()
             return self._row_to_todo(row) if row else None
 
-    def update_todo(
-        self,
-        todo_id: int,
-        *,
-        title: Optional[str] = None,
-        note: Optional[str] = None,
-        category: Optional[str] = None,
-        priority: Optional[int] = None,
-    ) -> Optional[TodoItem]:
-        existing = self.get_todo(todo_id)
-        if not existing:
-            return None
-        new_title = existing.title if title is None else title.strip()
-        if not new_title:
-            return existing
-        new_note = existing.note if note is None else note.strip()
-        new_category = existing.category if category is None else (category or "默认")
-        new_priority = existing.priority if priority is None else int(priority)
+    @property
+    def has_unbacked_changes(self):
+        return self.db_path.name != ':memory:' and self._snapshot_changes != self._conn.total_changes
+
+    def draft_keys(self):
+        with self._lock:
+            return [row[0] for row in self._conn.execute('SELECT key FROM drafts')]
+
+    def get_draft(self, key):
+        with self._lock:
+            row = self._conn.execute('SELECT payload FROM drafts WHERE key=?', (key,)).fetchone()
+            if not row:
+                return None
+            try:
+                payload = json.loads(row[0])
+            except (TypeError, ValueError):
+                return None
+            return payload if isinstance(payload, dict) else None
+
+    def set_draft(self, key, payload):
+        with self._lock, self._conn:
+            if payload is None:
+                self._clear_draft(key)
+            else:
+                self._conn.execute('''INSERT INTO drafts(key,payload) VALUES(?,?)
+                    ON CONFLICT(key) DO UPDATE SET payload=excluded.payload''',
+                    (key, json.dumps(payload, ensure_ascii=False)))
+
+    def _clear_draft(self, key):
+        if key:
+            self._conn.execute('DELETE FROM drafts WHERE key=?', (key,))
+
+    def add_todo(self, title: str, note: str = '', category: str = '默认', priority: int = 0, *, draft_key=None) -> TodoItem:
+        if not title.strip():
+            raise ValueError('待办内容不能为空')
         ts = now_str()
         with self._lock, self._conn:
-            self._conn.execute(
-                """
-                UPDATE todos
-                SET title = ?, note = ?, category = ?, priority = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (new_title, new_note, new_category, new_priority, ts, todo_id),
-            )
-            row = self._conn.execute("SELECT * FROM todos WHERE id = ?", (todo_id,)).fetchone()
-            return self._row_to_todo(row)
+            cur = self._conn.execute('''INSERT INTO todos(uid,title,note,category,priority,status,created_at,updated_at)
+                VALUES(?,?,?,?,?,'active',?,?)''', (uuid4().hex, title.strip(), note.strip(), category or '默认', int(priority), ts, ts))
+            self._clear_draft(draft_key)
+            return self.get_todo(cur.lastrowid)
 
-    def toggle_complete(self, todo_id: int) -> Optional[TodoItem]:
-        existing = self.get_todo(todo_id)
-        if not existing:
-            return None
-        ts = now_str()
-        if existing.status == "active":
-            new_status = "completed"
-            completed_at = ts
-        else:
-            new_status = "active"
-            completed_at = None
+    def update_todo(self, todo_id: int, *, title=None, note=None, category=None, priority=None, base=None, draft_key=None):
+        # 在写事务内读取当前值，只将修改过的字段与原始快照比较。不同字段可以安全合并。
         with self._lock, self._conn:
-            self._conn.execute(
-                """
-                UPDATE todos
-                SET status = ?, completed_at = ?, archived_at = NULL, updated_at = ?
-                WHERE id = ?
-                """,
-                (new_status, completed_at, ts, todo_id),
-            )
-            row = self._conn.execute("SELECT * FROM todos WHERE id = ?", (todo_id,)).fetchone()
-            return self._row_to_todo(row)
+            self._conn.execute('BEGIN IMMEDIATE')
+            item = self.get_todo(todo_id)
+            if base is not None and (not item or base.uid != item.uid or base.id != item.id):
+                raise EditConflict('任务已删除或已更换')
+            if not item:
+                return None
+            requested = dict(title=title, note=note, category=category, priority=priority)
+            updates = {}
+            for name, val in requested.items():
+                if val is None or (base is not None and val == getattr(base, name)):
+                    continue
+                if name == 'title':
+                    val = val.strip()
+                    if not val:
+                        raise ValueError('标题不能为空')
+                elif name == 'category':
+                    val = val or '默认'
+                elif name == 'priority' and val not in (0, 1, 2):
+                    raise ValueError('优先级无效')
+                current = getattr(item, name)
+                if current == val:
+                    continue
+                if base is not None and current != getattr(base, name):
+                    raise EditConflict('同一字段已经改变')
+                updates[name] = val
+            if updates:
+                assignments = ', '.join(f'{k}=?' for k in updates)
+                changed = self._conn.execute(f'''UPDATE todos SET {assignments},updated_at=?,revision=revision+1
+                      WHERE id=? AND uid=? AND revision=? AND deleted_at IS NULL''',
+                      (*updates.values(), now_str(), todo_id, item.uid, item.revision)).rowcount
+                if not changed:
+                    raise EditConflict('任务发生变化')
+            self._clear_draft(draft_key)
+            return self.get_todo(todo_id)
 
-    def archive_todo(self, todo_id: int, mark_completed_if_active: bool = False) -> Optional[TodoItem]:
-        existing = self.get_todo(todo_id)
-        if not existing:
-            return None
-        ts = now_str()
-        completed_at = existing.completed_at
-        if mark_completed_if_active and not completed_at:
-            completed_at = ts
+    def _state(self, item, status, completed, archived, ts):
+        # 兼容旧库三态。是否已完成看 completed_at，不从 archived 推断。
+        self._conn.execute('''UPDATE todos SET revision=revision+1, status=?,completed_at=?,archived_at=?,updated_at=?
+            WHERE id=? AND deleted_at IS NULL''', (status, completed, archived, ts, item.id))
+        if bool(completed) != bool(item.completed_at):
+            self._conn.execute('INSERT INTO task_events(todo_id,kind,at) VALUES(?,?,?)',
+                               (item.id, 'completed' if completed else 'reopened', ts))
+        return self.get_todo(item.id)
+
+    def toggle_complete(self, todo_id: int):
         with self._lock, self._conn:
-            self._conn.execute(
-                """
-                UPDATE todos
-                SET status = 'archived', completed_at = ?, archived_at = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (completed_at, ts, ts, todo_id),
-            )
-            row = self._conn.execute("SELECT * FROM todos WHERE id = ?", (todo_id,)).fetchone()
-            return self._row_to_todo(row)
+            item = self.get_todo(todo_id)
+            if not item:
+                return None
+            ts = now_str()
+            if item.status == 'active':
+                return self._state(item, 'completed', ts, None, ts)
+            return self._state(item, 'active', None, None, ts)
 
-    def archive_all_completed(self) -> int:
-        ts = now_str()
+    def archive_todo(self, todo_id: int, mark_completed_if_active=False):
         with self._lock, self._conn:
-            cur = self._conn.execute(
-                """
-                UPDATE todos
-                SET status = 'archived', archived_at = ?, updated_at = ?
-                WHERE status = 'completed'
-                """,
-                (ts, ts),
-            )
-            return cur.rowcount
+            item = self.get_todo(todo_id)
+            if not item or item.status == 'archived':
+                return item
+            ts = now_str()
+            completed = item.completed_at or (ts if mark_completed_if_active else None)
+            return self._state(item, 'archived', completed, ts, ts)
 
-    def run_auto_archive(self, days: int) -> int:
-        """Archive completed tasks whose completion time is older than `days` calendar days."""
+    def restore_todo(self, todo_id: int, to_status='active'):
+        with self._lock, self._conn:
+            item = self.get_todo(todo_id)
+            if not item:
+                return None
+            ts = now_str()
+            if to_status == 'completed':
+                return self._state(item, 'completed', item.completed_at or ts, None, ts)
+            return self._state(item, 'active', None, None, ts)
+
+    def _archive_completed(self, cutoff=None):
+        ts = now_str()
+        sql = "UPDATE todos SET revision=revision+1, status='archived', archived_at=?, updated_at=? WHERE status='completed' AND deleted_at IS NULL"
+        params = [ts, ts]
+        if cutoff:
+            sql += ' AND COALESCE(completed_at,updated_at) < ?'
+            params.append(cutoff)
+        with self._lock, self._conn:
+            return self._conn.execute(sql, params).rowcount
+
+    def archive_all_completed(self):
+        return self._archive_completed()
+
+    def run_auto_archive(self, days: int):
         if days <= 0:
             return 0
-        cutoff_date = (datetime.now() - timedelta(days=days - 1)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        cutoff_str = cutoff_date.strftime(TIME_FMT)
-        ts = now_str()
-        with self._lock, self._conn:
-            cur = self._conn.execute(
-                """
-                UPDATE todos
-                SET status = 'archived', archived_at = ?, updated_at = ?
-                WHERE status = 'completed'
-                  AND COALESCE(completed_at, updated_at) < ?
-                """,
-                (ts, ts, cutoff_str),
-            )
-            return cur.rowcount
-
-    def restore_todo(self, todo_id: int, to_status: str = "active") -> Optional[TodoItem]:
-        existing = self.get_todo(todo_id)
-        if not existing:
-            return None
-        ts = now_str()
-        if to_status == "completed":
-            completed_at = existing.completed_at or ts
-        else:
-            to_status = "active"
-            completed_at = None
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                UPDATE todos
-                SET status = ?, completed_at = ?, archived_at = NULL, updated_at = ?
-                WHERE id = ?
-                """,
-                (to_status, completed_at, ts, todo_id),
-            )
-            row = self._conn.execute("SELECT * FROM todos WHERE id = ?", (todo_id,)).fetchone()
-            return self._row_to_todo(row)
+        cutoff = (datetime.now() - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0)
+        return self._archive_completed(cutoff.strftime(TIME_FMT))
 
     def delete_todo(self, todo_id: int) -> bool:
         with self._lock, self._conn:
-            cur = self._conn.execute("DELETE FROM todos WHERE id = ?", (todo_id,))
-            return cur.rowcount > 0
+            return bool(self._conn.execute('UPDATE todos SET revision=revision+1,deleted_at=? WHERE id=? AND deleted_at IS NULL',
+                                           (now_str(), todo_id)).rowcount)
 
-    # ------------------------------------------------------------------
-    # Queries & Retrospective (复盘) Analytics
-    # ------------------------------------------------------------------
-    def list_todos(
-        self,
-        *,
-        statuses: Optional[List[str]] = None,
-        category: Optional[str] = None,
-        search: str = "",
-        date_from: Optional[str] = None,
-        date_to: Optional[str] = None,
-    ) -> List[TodoItem]:
-        clauses: List[str] = []
-        params: List[Any] = []
+    def undelete(self, todo_id: int):
+        with self._lock, self._conn:
+            changed = self._conn.execute('UPDATE todos SET revision=revision+1,deleted_at=NULL WHERE id=? AND deleted_at IS NOT NULL',
+                                         (todo_id,)).rowcount
+            return self.get_todo(todo_id) if changed else None
 
+    def trash(self, limit=100, offset=0):
+        with self._lock:
+            return [self._row_to_todo(r) for r in self._conn.execute(
+                'SELECT * FROM todos WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC,id DESC LIMIT ? OFFSET ?',
+                (limit, offset))]
+
+    def list_todos(self, *, statuses=None, category=None, search='', date_from=None, date_to=None):
+        clauses, params = ['deleted_at IS NULL'], []
         if statuses:
-            placeholders = ",".join("?" for _ in statuses)
-            clauses.append(f"status IN ({placeholders})")
+            clauses.append('status IN (' + ','.join('?' for _ in statuses) + ')')
             params.extend(statuses)
-
-        if category and category not in ("全部", "全部分类"):
-            clauses.append("category = ?")
+        if category and category not in ('全部', '全部分类'):
+            clauses.append('category=?')
             params.append(category)
-
-        if search and search.strip():
-            kw = f"%{search.strip()}%"
-            clauses.append("(title LIKE ? OR note LIKE ? OR category LIKE ?)")
-            params.extend([kw, kw, kw])
-
+        if search.strip():
+            clauses.append('(title LIKE ? OR note LIKE ? OR category LIKE ?)')
+            params.extend([f'%{search.strip()}%'] * 3)
         if date_from:
-            clauses.append("substr(created_at, 1, 10) >= ?")
+            clauses.append('created_at>=?')
             params.append(date_from)
-
         if date_to:
-            clauses.append("substr(created_at, 1, 10) <= ?")
+            clauses.append("created_at < date(?, '+1 day')")
             params.append(date_to)
-
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"""
-            SELECT * FROM todos
-            {where_sql}
-            ORDER BY
-                CASE status WHEN 'active' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END ASC,
-                priority DESC,
-                created_at DESC,
-                id DESC
-        """
+        sql = 'SELECT * FROM todos WHERE ' + ' AND '.join(clauses) + ''' ORDER BY
+            CASE status WHEN 'active' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END, priority DESC, created_at DESC,id DESC'''
         with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
-            return [self._row_to_todo(r) for r in rows]
+            return [self._row_to_todo(row) for row in self._conn.execute(sql, params)]
 
-    def get_counts(self) -> Dict[str, int]:
+    def get_counts(self):
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT status, COUNT(*) AS cnt FROM todos GROUP BY status"
-            ).fetchall()
-            counts = {"active": 0, "completed": 0, "archived": 0}
-            for row in rows:
-                counts[row["status"]] = row["cnt"]
-            counts["total"] = sum(counts.values())
+            counts = dict(active=0, completed=0, archived=0)
+            counts.update(self._conn.execute('SELECT status,COUNT(*) FROM todos WHERE deleted_at IS NULL GROUP BY status'))
+            counts['total'] = sum(counts.values())
             return counts
 
-    def get_review_data(
-        self,
-        *,
-        date_from: Optional[str] = None,
-        date_to: Optional[str] = None,
-        search: str = "",
-        status_filter: str = "all",
-        category: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        statuses: Optional[List[str]] = None
-        if status_filter == "archived":
-            statuses = ["archived"]
-        elif status_filter == "done":
-            statuses = ["completed", "archived"]
-        elif status_filter == "active":
-            statuses = ["active"]
-
-        items = self.list_todos(
-            statuses=statuses,
-            category=category,
-            search=search,
-            date_from=date_from,
-            date_to=date_to,
-        )
-
-        total = len(items)
-        active = sum(1 for i in items if i.status == "active")
-        completed = sum(1 for i in items if i.status == "completed")
-        archived = sum(1 for i in items if i.status == "archived")
-        done_count = sum(1 for i in items if i.status in ("completed", "archived") and (i.completed_at or i.status == "completed"))
-        # Treat archived items as completed in completion rate if they were completed or archived
-        finished_count = completed + archived
-        completion_rate = round((finished_count / total) * 100, 1) if total > 0 else 0.0
-
-        durations = [d for i in items if (d := i.duration_seconds()) is not None]
-        avg_duration_sec = (sum(durations) / len(durations)) if durations else None
-
-        by_day: Dict[str, List[TodoItem]] = defaultdict(list)
-        by_category: Dict[str, int] = defaultdict(int)
-        for item in items:
-            by_day[item.created_date() or "未知日期"].append(item)
-            by_category[item.category] += 1
-
-        sorted_days = sorted(by_day.keys(), reverse=True)
-
-        return {
-            "items": items,
-            "by_day": [(d, by_day[d]) for d in sorted_days],
-            "stats": {
-                "total": total,
-                "active": active,
-                "completed": completed,
-                "archived": archived,
-                "done_count": done_count,
-                "finished_count": finished_count,
-                "completion_rate": completion_rate,
-                "avg_duration_sec": avg_duration_sec,
-                "avg_duration_text": format_duration(avg_duration_sec) if avg_duration_sec is not None else "—",
-                "by_category": dict(by_category),
-            },
-        }
-
-    def get_dates_with_activity(self, year: int, month: int) -> Set[str]:
-        return set(self.get_month_day_summary(year, month).keys())
-
-    def get_month_day_summary(self, year: int, month: int) -> Dict[str, Dict[str, Any]]:
-        """Return per-day activity summary for the Apple Calendar indicator dots & tooltips."""
-        prefix = f"{year:04d}-{month:02d}-%"
-        summary: Dict[str, Dict[str, Any]] = {}
-        with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT
-                    substr(created_at, 1, 10) AS d,
-                    COUNT(*) AS total,
-                    SUM(CASE WHEN status IN ('completed', 'archived') THEN 1 ELSE 0 END) AS finished
-                FROM todos
-                WHERE created_at LIKE ?
-                GROUP BY d
-                """,
-                (prefix,),
-            ).fetchall()
-            for r in rows:
-                if r["d"]:
-                    summary[r["d"]] = {
-                        "total": int(r["total"]),
-                        "finished": int(r["finished"] or 0),
-                        "has_note": False,
-                    }
-
-            note_rows = self._conn.execute(
-                """
-                SELECT period_key FROM review_notes
-                WHERE period_type = 'day' AND period_key LIKE ? AND trim(reflection) != ''
-                """,
-                (prefix,),
-            ).fetchall()
-            for nr in note_rows:
-                d = nr["period_key"]
-                if d in summary:
-                    summary[d]["has_note"] = True
-                else:
-                    summary[d] = {"total": 0, "finished": 0, "has_note": True}
-        return summary
-
-    # ------------------------------------------------------------------
-    # Review Reflection Notes
-    # ------------------------------------------------------------------
     def get_review_note(self, period_type: str, period_key: str) -> str:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT reflection FROM review_notes WHERE period_type = ? AND period_key = ?",
-                (period_type, period_key),
-            ).fetchone()
-            return row["reflection"] if row else ""
+            row = self._conn.execute('SELECT reflection FROM review_notes WHERE period_type=? AND period_key=?',
+                                     (period_type, period_key)).fetchone()
+            return row[0] if row else ''
+
+    def legacy_notes(self):
+        with self._lock:
+            return [tuple(r) for r in self._conn.execute('''SELECT period_key,reflection FROM review_notes
+                WHERE period_type='day' AND (period_key LIKE 'week-%' OR period_key LIKE '____-__')
+                ORDER BY updated_at DESC''')]
 
     def save_review_note(self, period_type: str, period_key: str, reflection: str) -> ReviewNote:
-        ts = now_str()
         with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO review_notes (period_type, period_key, reflection, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(period_type, period_key)
-                DO UPDATE SET reflection = excluded.reflection, updated_at = excluded.updated_at
-                """,
-                (period_type, period_key, reflection.strip(), ts),
-            )
-            row = self._conn.execute(
-                "SELECT * FROM review_notes WHERE period_type = ? AND period_key = ?",
-                (period_type, period_key),
-            ).fetchone()
-            return ReviewNote(
-                id=row["id"],
-                period_type=row["period_type"],
-                period_key=row["period_key"],
-                reflection=row["reflection"],
-                updated_at=row["updated_at"],
-            )
+            self._conn.execute('''INSERT INTO review_notes(period_type,period_key,reflection,updated_at)
+                VALUES(?,?,?,?) ON CONFLICT(period_type,period_key) DO UPDATE SET
+                reflection=excluded.reflection, updated_at=excluded.updated_at''',
+                (period_type, period_key, reflection, now_str()))
+            row = self._conn.execute('SELECT id,period_type,period_key,reflection,updated_at FROM review_notes WHERE period_type=? AND period_key=?',
+                                     (period_type, period_key)).fetchone()
+            return ReviewNote(*row)
 
-    def export_review_markdown(
-        self,
-        *,
-        date_from: Optional[str] = None,
-        date_to: Optional[str] = None,
-        range_label: str = "全部记录",
-        reflection_key: Optional[str] = None,
-    ) -> str:
-        data = self.get_review_data(date_from=date_from, date_to=date_to)
-        stats = data["stats"]
-        lines = [
-            f"# 待办复盘报告 · {range_label}",
-            "",
-            f"- **导出时间**: {now_str()}",
-            f"- **统计区间**: {date_from or '起始'} ~ {date_to or '至今'}",
-            f"- **总计事项**: {stats['total']} 项（进行中 {stats['active']} · 已完成 {stats['completed']} · 已归档 {stats['archived']}）",
-            f"- **完成/归档率**: {stats['completion_rate']}%",
-            f"- **平均完成耗时**: {stats['avg_duration_text']}",
-            "",
-        ]
-
-        if reflection_key:
-            reflection = self.get_review_note("day", reflection_key)
-            if reflection:
-                lines.extend(["## 复盘心得", "", reflection, ""])
-
-        lines.append("## 事项时间线")
-        lines.append("")
-        if not data["by_day"]:
-            lines.append("_该时间段内暂无记录。_")
-        else:
-            for day, day_items in data["by_day"]:
-                lines.append(f"### {day}")
-                for item in day_items:
-                    mark = "x" if item.status in ("completed", "archived") else " "
-                    status_tag = {
-                        "active": "进行中",
-                        "completed": "已完成",
-                        "archived": "已归档",
-                    }.get(item.status, item.status)
-                    prio = f"[{PRIORITY_LABELS.get(item.priority, '普通')}]" if item.priority > 0 else ""
-                    meta = [f"创建 {item.created_at[11:16]}"]
-                    if item.completed_at:
-                        meta.append(f"完成 {item.completed_at[11:16]}")
-                    if item.archived_at:
-                        meta.append(f"归档 {item.archived_at[11:16]}")
-                    dur = item.duration_text()
-                    if dur:
-                        meta.append(f"耗时 {dur}")
-                    lines.append(
-                        f"- [{mark}] {prio} **{item.title}** `#{item.category}` `{status_tag}` — {' · '.join(meta)}"
-                    )
-                    if item.note:
-                        lines.append(f"  > {item.note}")
-                lines.append("")
-        return "\n".join(lines).strip() + "\n"
-
-    # ------------------------------------------------------------------
-    # Settings Persistence
-    # ------------------------------------------------------------------
     def load_settings(self) -> AppSettings:
-        defaults = asdict(AppSettings())
+        values = asdict(AppSettings())
         with self._lock:
-            rows = self._conn.execute("SELECT key, value FROM settings").fetchall()
-            for row in rows:
-                key = row["key"]
-                if key in defaults:
-                    try:
-                        defaults[key] = json.loads(row["value"])
-                    except json.JSONDecodeError:
-                        pass
-        return AppSettings(**defaults)
+            for key, raw in self._conn.execute('SELECT key,value FROM settings'):
+                if key not in values:
+                    continue
+                try:
+                    value = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                default = values[key]
+                if default is None:
+                    if value is None or type(value) is int and abs(value) < 100000:
+                        values[key] = value
+                elif type(value) is type(default) or (type(default) is float and type(value) is int):
+                    values[key] = value
+        s = AppSettings(**values)
+        s.opacity = max(0.25, min(1., s.opacity))
+        s.width = max(300, min(10000, s.width))
+        s.height = max(380, min(10000, s.height))
+        s.corner_radius = max(8, min(32, s.corner_radius))
+        if s.auto_archive_days not in (0, 1, 3, 7):
+            s.auto_archive_days = 0
+        return s
 
-    def save_settings(self, settings: AppSettings) -> None:
-        payload = asdict(settings)
+    def save_settings(self, settings: AppSettings):
+        self.save_settings_patch(asdict(settings))
+
+    def save_settings_patch(self, changes):
+        defaults = vars(AppSettings())
+        ranges = {'width': (300,10000), 'height': (380,10000), 'opacity': (0.25,1.), 'corner_radius': (8,32)}
+        enums = {'theme': ('light','dark'), 'desktop_layer': ('above_icons','below_icons'),
+                 'auto_archive_days': (0,1,3,7)}
+        for key, value in changes.items():
+            if key not in defaults:
+                raise ValueError('未知设置')
+            if key in ('pos_x','pos_y'):
+                if not (value is None or type(value) is int and abs(value) < 100000):
+                    raise ValueError('位置无效')
+            elif type(defaults[key]) is not type(value) and not (key == 'opacity' and type(value) is int):
+                raise ValueError('设置类型不匹配')
+            if key in ranges and not ranges[key][0] <= value <= ranges[key][1]:
+                raise ValueError('设置超出范围')
+            if key in enums and value not in enums[key]:
+                raise ValueError('设置值无效')
         with self._lock, self._conn:
-            for key, val in payload.items():
-                self._conn.execute(
-                    """
-                    INSERT INTO settings (key, value) VALUES (?, ?)
-                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                    """,
-                    (key, json.dumps(val, ensure_ascii=False)),
-                )
+            self._conn.executemany('''INSERT INTO settings(key,value) VALUES(?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value<>excluded.value''',
+                [(k, json.dumps(v, ensure_ascii=False)) for k, v in changes.items()])

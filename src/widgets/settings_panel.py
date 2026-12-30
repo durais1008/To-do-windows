@@ -37,9 +37,10 @@ from .custom_controls import (
 class SettingsContentWidget(QWidget):
     """Reusable Apple-style Settings form usable both inline and inside a top-level window."""
 
-    settings_changed = pyqtSignal(AppSettings)
+    settings_changed = pyqtSignal(dict)
     size_preset_requested = pyqtSignal(int, int)
     archive_now_requested = pyqtSignal()
+    maintenance_requested = pyqtSignal(str)
 
     def __init__(
         self,
@@ -202,7 +203,7 @@ class SettingsContentWidget(QWidget):
         self.width_spin = QSpinBox()
         self.width_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         self.width_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.width_spin.setRange(280, 960)
+        self.width_spin.setRange(300, 960)
         self.width_spin.setSingleStep(10)
         self.width_spin.setSuffix(" px")
         self.width_spin.setMinimumWidth(68)
@@ -212,7 +213,7 @@ class SettingsContentWidget(QWidget):
         self.height_spin = QSpinBox()
         self.height_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         self.height_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.height_spin.setRange(320, 1080)
+        self.height_spin.setRange(380, 1080)
         self.height_spin.setSingleStep(10)
         self.height_spin.setSuffix(" px")
         self.height_spin.setMinimumWidth(68)
@@ -284,6 +285,17 @@ class SettingsContentWidget(QWidget):
         db_row.addWidget(open_dir_btn, 1)
         db_row.addWidget(arch_btn, 1)
         card_sys.addLayout(db_row)
+        safeguards = QHBoxLayout()
+        for label, command in [('回收站', 'trash'), ('立即备份', 'backup'), ('恢复备份', 'restore')]:
+            btn = QPushButton(label)
+            btn.setObjectName('SoftBtn')
+            btn.clicked.connect(lambda checked=False, op=command: self.maintenance_requested.emit(op))
+            safeguards.addWidget(btn)
+        card_sys.addLayout(safeguards)
+        hint = QLabel('变更后每天最多自动备份一次，保留最近 7 份。恢复前会另外保存当前数据。')
+        hint.setWordWrap(True)
+        hint.setObjectName('SubHint')
+        card_sys.addWidget(hint)
 
         lay.addWidget(sec_sys)
         lay.addStretch()
@@ -332,6 +344,7 @@ class SettingsContentWidget(QWidget):
             self.auto_archive_drop.set_current_index(idx)
         self.startup_switch.setChecked(s.launch_at_startup, animate=False)
         self._refresh_layer_hint()
+        self._baseline = vars(s).copy()
         self._syncing = False
 
     def _refresh_layer_hint(self) -> None:
@@ -352,7 +365,9 @@ class SettingsContentWidget(QWidget):
 
     def _emit_change(self) -> None:
         if not self._syncing:
-            self.settings_changed.emit(AppSettings(**self._settings.__dict__))
+            delta = {k: v for k, v in vars(self._settings).items() if v != self._baseline[k]}
+            if delta:
+                self.settings_changed.emit(delta)
 
     def _on_topmost_toggled(self, checked: bool) -> None:
         self._settings.always_on_top = checked
