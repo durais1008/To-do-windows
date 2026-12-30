@@ -1,0 +1,66 @@
+name: Build & Release Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "手动发布版本号（例如 v1.0.0）"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      QT_QPA_PLATFORM: "offscreen"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Run database unit tests
+        shell: pwsh
+        run: |
+          python -m unittest tests.test_core.TestTodoDatabase -v
+
+      - name: Build standalone Windows EXE
+        shell: pwsh
+        run: |
+          python build_exe.py
+          New-Item -ItemType Directory -Force -Path release_assets | Out-Null
+          Copy-Item "dist/桌面待办浮窗.exe" "release_assets/AppleGlassTodo-Windows-x64.exe"
+          Compress-Archive -Path "dist/桌面待办浮窗.exe", "README.md" -DestinationPath "release_assets/AppleGlassTodo-Windows-x64.zip" -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          name: "Apple Glass Desktop Todo ${{ inputs.tag_name || github.ref_name }}"
+          generate_release_notes: true
+          body: |
+            ### 下载说明
+            - **单文件直启版**：下载 `AppleGlassTodo-Windows-x64.exe`，双击即可运行（无需 Python 环境）。
+            - **中文名压缩包版**：下载 `AppleGlassTodo-Windows-x64.zip`，解压后双击 `桌面待办浮窗.exe` 运行。
+            - 数据自动保存在同目录 `data/todo_archive.db`；按全局快捷键 `Ctrl + Alt + T` 可随时呼出或从桌面图标下方切回编辑。
+          files: |
+            release_assets/AppleGlassTodo-Windows-x64.exe
+            release_assets/AppleGlassTodo-Windows-x64.zip
