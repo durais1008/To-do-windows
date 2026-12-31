@@ -5,10 +5,13 @@
 """
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
+from typing import Literal
 
 from PyQt6.QtWidgets import QApplication, QFileDialog
 
+from ..diagnostics import report
 from ..widgets import sheets
 from ..widgets.trash_sheet import TrashSheet
 
@@ -23,14 +26,46 @@ class TrashBrowser:
         self.offset = 0
 
     def load(self, step: int = 0):
-        self.offset = max(0, self.offset + step)
-        items = self.service.db.trash(limit=self.PAGE_SIZE + 1, offset=self.offset)
-        if self.offset and not items:
-            return self.load(-self.PAGE_SIZE)
-        return items[:self.PAGE_SIZE], len(items) > self.PAGE_SIZE, self.offset
+        offset = max(0, self.offset + step)
+        while True:
+            items = self.service.db.trash(limit=self.PAGE_SIZE + 1, offset=offset)
+            if items or offset == 0:
+                self.offset = offset
+                return items[:self.PAGE_SIZE], len(items) > self.PAGE_SIZE, offset
+            offset = max(0, offset - self.PAGE_SIZE)
+
+    @staticmethod
+    def restore_destination(item) -> str:
+        if item.is_archived:
+            return '归档复盘 · 已归档'
+        if item.is_completed:
+            return '待办清单 · 已完成（受显示设置影响）'
+        return '待办清单 · 进行中'
 
     def restore(self, task_id) -> bool:
-        return bool(self.service.undelete(task_id))
+        return self.restore_result(task_id) == 'restored'
+
+    def restore_result(self, task_id) -> Literal['restored', 'stale', 'error']:
+        if task_id is None:
+            return 'stale'
+        failed = False
+
+        def mark_failed(_message):
+            nonlocal failed
+            failed = True
+
+        # TaskService 同步报告写入失败；单纯没有改动表示条目已不在回收站。
+        self.service.failed.connect(mark_failed)
+        try:
+            restored = self.service.undelete(task_id)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            report('undelete', exc)
+            return 'error'
+        finally:
+            self.service.failed.disconnect(mark_failed)
+        if restored:
+            return 'restored'
+        return 'error' if failed else 'stale'
 
 
 class MaintenanceController:
@@ -79,7 +114,6 @@ class MaintenanceController:
                 return
             snapshot = owner.db.restore_backup(Path(name))
         except Exception as exc:
-            from ..diagnostics import report
             report('restore', exc)
             owner._show_error('操作未完成。请保留数据目录及备份，检查备份版本、文件与存储空间。')
             return

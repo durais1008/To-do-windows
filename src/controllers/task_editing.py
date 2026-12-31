@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from PyQt6.QtCore import QSignalBlocker
+from PyQt6 import sip
+from PyQt6.QtCore import QSignalBlocker, QTimer, Qt
 from PyQt6.QtWidgets import QApplication
 
 from ..window_geometry import fit_window
 from ..widgets import sheets
-from ..widgets.todo_row import EditTodoDialog
+from ..widgets.todo_row import EditTodoDialog, TodoRowWidget
 
 
 class TaskEditing:
@@ -46,6 +47,34 @@ class TaskEditing:
                                      priority=w.new_prio_drop.current_data(), draft_key='new'):
             with QSignalBlocker(w.todo_input):
                 w.todo_input.clear()
+            w.todo_input.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _return_focus(self, dlg, uid, anchor, review):
+        w = self.owner
+        if (sip.isdeleted(w) or getattr(w, '_closing', False) or w._edit_dialog is not dlg
+                or dlg.isVisible()):
+            return
+        target_window = anchor if not sip.isdeleted(anchor) and anchor.isVisible() else w
+        active = QApplication.activeWindow()
+        if target_window.isMinimized() or active not in (None, anchor, w, dlg):
+            return
+        if review is not None and not sip.isdeleted(review) and review.isVisible():
+            # 复盘刷新可能重建卡片；只在原面板已呈现的结果中找，不切页或查询数据库。
+            rows = review.list_container.findChildren(TodoRowWidget)
+            fallback = review.status_drop
+            scroll = review.scroll.ensureWidgetVisible
+        else:
+            rows = w._rows.values()
+            fallback = w.todo_input
+            scroll = getattr(w, '_scroll_row_into_view', None)
+        target = next((row for row in rows if row.item.uid == uid and row.isVisible()), None)
+        if target is not None and scroll is not None:
+            scroll(target)
+        if target is None:
+            target = fallback
+        if target.isVisible() and target.isEnabled() and not target.window().isMinimized():
+            target.window().activateWindow()
+            target.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def open(self, task_id):
         w = self.owner
@@ -59,10 +88,13 @@ class TaskEditing:
         item = w.db.get_todo(task_id)
         if not item:
             return
+        anchor = QApplication.activeWindow() or w
+        review = next((panel for panel in getattr(w, 'review_panels', tuple)()
+                       if panel.isVisible() and panel.window() is anchor), None)
         dlg = w._edit_dialog = EditTodoDialog(item, w._palette)
         dlg.bind_service(self.service)
         dlg.saved.connect(lambda *_: self.save(dlg))
-        anchor = QApplication.activeWindow() or w
+        dlg.closed.connect(lambda: QTimer.singleShot(0, lambda: self._return_focus(dlg, item.uid, anchor, review)))
         desired = dlg.geometry()
         desired.moveCenter(anchor.frameGeometry().center())
         dlg.setGeometry(fit_window(dlg, desired, anchor=anchor))

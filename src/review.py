@@ -81,7 +81,7 @@ def _activity_sql(
                    MAX(CASE WHEN created = 0 THEN at END) AS done_at
             FROM activity GROUP BY todo_id, day
         ), matched AS (
-            SELECT t.id, t.category, t.status, t.created_at, p.day, p.created, p.done_at,
+            SELECT t.id, t.category, t.status, t.created_at, t.priority, p.day, p.created, p.done_at,
                    ({_IS_DONE}) AS finished,
                    unixepoch(p.done_at) - unixepoch(t.created_at) AS elapsed
             FROM per_task AS p JOIN todos AS t ON t.id = p.todo_id
@@ -112,20 +112,44 @@ _STATS_SQL = _TOTALS_SQL + """
     SELECT totals.*, categories.* FROM totals LEFT JOIN categories ON 1
 """
 
-# 先分页再取任务正文；同一秒的任务用 id 保证翻页顺序稳定。
-_PAGE_SQL = """
+# 排序方式：时间线（最近活动在前，默认）、优先级（紧急→重要→普通）、创建日期（最新在前）。
+SORT_KEYS = ("timeline", "priority", "created")
+
+
+def _page_sql(sort: str) -> str:
+    """先分页再取任务正文；同一秒并用 id 保证翻页顺序稳定。"""
+    if sort == "priority":
+        page_order = "priority DESC, review_at DESC, id DESC"
+        final_order = "p.priority DESC, p.review_at DESC, p.id DESC"
+    elif sort == "created":
+        page_order = "created_at DESC, id DESC"
+        final_order = "p.created_at DESC, p.id DESC"
+    else:
+        page_order = "review_at DESC, id DESC"
+        final_order = "p.review_at DESC, p.id DESC"
+    return f"""
     , page AS (
-        SELECT id, COALESCE(done_at, created_at) AS review_at, done_at, finished, elapsed
-        FROM matched ORDER BY review_at DESC, id DESC LIMIT :limit OFFSET :offset
+        SELECT id, COALESCE(done_at, created_at) AS review_at, done_at, finished, elapsed,
+               priority, created_at
+        FROM matched ORDER BY {page_order} LIMIT :limit OFFSET :offset
     )
     SELECT t.*, p.review_at, p.done_at, p.finished, p.elapsed
     FROM page AS p JOIN todos AS t ON t.id = p.id
-    ORDER BY p.review_at DESC, p.id DESC
+    ORDER BY {final_order}
 """
 
 
 def _review_day(row: sqlite3.Row) -> str:
     return row["review_at"][:10] or "未知日期"
+
+
+def _group_key(row: sqlite3.Row, sort: str) -> str:
+    """时间线按复盘日分组，优先级按等级分组，创建日期按创建日分组。"""
+    if sort == "priority":
+        return PRIORITY_LABELS.get(row["priority"], "普通")
+    if sort == "created":
+        return (row["created_at"] or "")[:10] or "未知日期"
+    return _review_day(row)
 
 
 def _totals(row: sqlite3.Row) -> dict[str, Any]:
@@ -143,13 +167,15 @@ class ReviewMixin:
     def _review_rows(
         self, date_from: str | None, date_to: str | None, search: str,
         category: str | None, status_filter: str, limit: int | None = None, offset: int = 0,
+        sort: str = "timeline",
     ) -> tuple[dict[str, Any], list[sqlite3.Row]]:
+        sort = sort if sort in SORT_KEYS else "timeline"
         sql, params = _activity_sql(date_from, date_to, search, category, status_filter)
         with self._lock:
             counts = self._conn.execute(sql + _STATS_SQL, params).fetchall()
             params["limit"] = -1 if limit is None else max(0, limit)
             params["offset"] = max(0, offset)
-            rows = self._conn.execute(sql + _PAGE_SQL, params).fetchall()
+            rows = self._conn.execute(sql + _page_sql(sort), params).fetchall()
 
         stats = _totals(counts[0])
         del stats["category"], stats["quantity"]
@@ -159,14 +185,18 @@ class ReviewMixin:
     def get_review_data(
         self, *, date_from: str | None = None, date_to: str | None = None,
         search: str = "", status_filter: str = "all", category: str | None = None,
-        limit: int | None = None, offset: int = 0,
+        limit: int | None = None, offset: int = 0, sort: str = "timeline",
     ) -> dict[str, Any]:
-        """统计覆盖全部匹配任务；items 和 by_day 只包含所请求的这一页。"""
+        """统计覆盖全部匹配任务；items 和 by_day 只包含所请求的这一页。
+
+        by_day 的分组键随 sort 变化：timeline/created 是日期，priority 是优先级名称。
+        """
+        sort = sort if sort in SORT_KEYS else "timeline"
         stats, rows = self._review_rows(
-            date_from, date_to, search, category, status_filter, limit, offset
+            date_from, date_to, search, category, status_filter, limit, offset, sort
         )
-        by_day = [(day, [self._row_to_todo(row) for row in group])
-                  for day, group in groupby(rows, _review_day)]
+        by_day = [(key, [self._row_to_todo(row) for row in group])
+                  for key, group in groupby(rows, lambda row: _group_key(row, sort))]
         items = [item for _, day_items in by_day for item in day_items]
         return {"items": items, "by_day": by_day, "stats": stats}
 

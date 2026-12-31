@@ -84,6 +84,32 @@ class ButtonHierarchy(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
         cls.app.setQuitOnLastWindowClosed(False)
 
+    def test_top_level_navigation_keeps_only_daily_views(self):
+        from src.database import TodoDatabase
+        from src.main_window import FloatingTodoWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = TodoDatabase(Path(tmp) / 'nav.db')
+            win = FloatingTodoWindow(db, Path(tmp))
+            try:
+                labels = list(win.tab_seg._labels)
+                self.assertEqual(len(labels), 2)
+                self.assertTrue(labels[0].startswith('待办'))
+                self.assertTrue(labels[1].startswith('归档复盘'))
+                # 低点击频率的「设置」不再占用一级分段，也不再有第三页。
+                self.assertEqual(win.pages.count(), 2)
+                self.assertFalse(any('设置' in label for label in labels))
+                # 入口仍保留在「⋯」更多菜单与托盘菜单里。
+                more = [a.text() for a in win._menu.actions()]
+                self.assertIn('打开偏好设置…', more)
+            finally:
+                with patch('PyQt6.QtWidgets.QApplication.quit'):
+                    win._closing = True
+                    win._stop_background_timers()
+                    win.hide()
+                    db.close()
+                win.deleteLater()
+
     def test_main_window_accent_reserved_for_add(self):
         from src.database import TodoDatabase
         from src.main_window import FloatingTodoWindow
@@ -140,12 +166,13 @@ class FooterAndCollapse(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_footer_labels_fit_inside_rounded_window(self):
-        for label in (self.win.status_badge, self.win.op_label):
+        # 底栏现在只保留层级状态徽标；透明度百分比已收进设置。
+        self.assertFalse(hasattr(self.win, 'op_label'))
+        for label in (self.win.status_badge,):
             self.assertGreaterEqual(label.height(), 15, label.objectName())
             bottom = label.mapTo(self.win, QPoint(0, label.height())).y()
             self.assertLessEqual(bottom, self.win.height() - 9, label.objectName())
-        right_edge = self.win.op_label.mapTo(self.win, QPoint(self.win.op_label.width(), 0)).x()
-        # 右下角缩放提示线占最后约 13px，文字要停在它左侧。
+        right_edge = self.win.status_badge.mapTo(self.win, QPoint(self.win.status_badge.width(), 0)).x()
         self.assertLessEqual(right_edge, self.win.width() - 16)
 
     def test_collapse_keeps_content_during_animation(self):

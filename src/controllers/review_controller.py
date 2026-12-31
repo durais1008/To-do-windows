@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -14,6 +15,18 @@ from .note_session import NoteKey, NoteSession
 if TYPE_CHECKING:
     from ..database import TodoDatabase
     from ..task_service import TaskService
+
+
+@dataclass(frozen=True)
+class ReviewContext:
+    """可在内嵌和独立复盘间传递；不包含草稿、翻页或导出选择。"""
+
+    range_index: int = 0
+    selected_date: str = ""
+    search: str = ""
+    category: str | None = None
+    status_filter: str = "all"
+    sort: str = "timeline"
 
 
 class ReviewController(QObject):

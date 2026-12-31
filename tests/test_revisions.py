@@ -223,12 +223,12 @@ class Editing(unittest.TestCase):
         self.assertFalse(self.db.draft_keys())
 
     def test_failed_settings_and_shutdown(self):
-        self.w._on_tab_changed(2)
-        self.w.inline_settings.opacity_slider.setValue(68)
+        self.w.open_settings_window()
+        self.w.settings_win.content.opacity_slider.setValue(68)
         with patch.object(self.db,'save_settings_patch',side_effect=sqlite3.OperationalError('PRIVATE')):
             self.assertFalse(self.w._flush_settings())
-        self.assertEqual(self.w.op_label.text(),'88%')
-        self.assertEqual(self.w.inline_settings.opacity_slider.value(),88)
+        self.assertEqual(self.w.settings.opacity, 0.88)
+        self.assertEqual(self.w.settings_win.content.opacity_slider.value(), 88)
         self.w.todo_input.setText('草稿')
         with patch.object(self.db,'set_draft',side_effect=sqlite3.OperationalError()),patch.object(QApplication,'quit') as quit_app:
             self.w._quit_app()

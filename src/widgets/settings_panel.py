@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Optional
 
@@ -54,6 +53,7 @@ class SettingsContentWidget(QWidget):
         self._db_path = db_path
         self._palette = palette
         self._syncing = False
+        self._size_dirty = False
         self._build_ui()
         self.apply_theme(palette)
         self.sync_from_settings(settings)
@@ -221,6 +221,11 @@ class SettingsContentWidget(QWidget):
         self.height_spin.setSingleStep(10)
         self.height_spin.setSuffix(" px")
         self.height_spin.setMinimumWidth(68)
+        self.width_spin.valueChanged.connect(self._mark_size_dirty)
+        self.height_spin.valueChanged.connect(self._mark_size_dirty)
+        self.size_hint = QLabel()
+        self.size_hint.setObjectName('SubHint')
+        self.size_hint.setWordWrap(True)
 
         apply_size_btn = QPushButton("应用")
         apply_size_btn.setObjectName("AccentPillBtn")
@@ -232,6 +237,7 @@ class SettingsContentWidget(QWidget):
         spin_row.addWidget(self.height_spin, 1)
         spin_row.addWidget(apply_size_btn)
         card_size.addLayout(spin_row)
+        card_size.addWidget(self.size_hint)
 
         preset_grid = QGridLayout()
         preset_grid.setSpacing(6)
@@ -273,10 +279,17 @@ class SettingsContentWidget(QWidget):
         hotkey_lbl.setObjectName("SubHint")
         card_sys.addWidget(hotkey_lbl)
 
-        db_lbl = QLabel(f"SQLite 数据库: {self._db_path.name}")
-        db_lbl.setObjectName("SubHint")
-        db_lbl.setToolTip(str(self._db_path))
-        card_sys.addWidget(db_lbl)
+        self.data_path_label = QLabel(f"当前数据文件：\n{self._db_path}")
+        self.data_path_label.setObjectName("SubHint")
+        self.data_path_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.data_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.data_path_label.setWordWrap(True)
+        self.data_path_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        card_sys.addWidget(self.data_path_label)
+        path_hint = QLabel('换了程序目录会打开另一份数据；看到空清单时，先核对路径，不要覆盖旧数据。')
+        path_hint.setObjectName('SubHint')
+        path_hint.setWordWrap(True)
+        card_sys.addWidget(path_hint)
 
         db_row = QHBoxLayout()
         db_row.setSpacing(6)
@@ -341,8 +354,10 @@ class SettingsContentWidget(QWidget):
         self.radius_slider.setValue(s.corner_radius)
         self.radius_val_lbl.setText(f"{s.corner_radius} px")
         self.acrylic_switch.setChecked(s.acrylic_blur, animate=False)
-        self.width_spin.setValue(s.width)
-        self.height_spin.setValue(s.height)
+        if not self._size_dirty:
+            self.width_spin.setValue(s.width)
+            self.height_spin.setValue(s.height)
+        self._update_size_hint()
         idx = self.auto_archive_drop.find_data(s.auto_archive_days)
         if idx >= 0:
             self.auto_archive_drop.set_current_index(idx)
@@ -409,12 +424,22 @@ class SettingsContentWidget(QWidget):
         self._settings.acrylic_blur = checked
         self._emit_change()
 
+    def _mark_size_dirty(self, *_):
+        if not self._syncing:
+            self._size_dirty = (self.width_spin.value(), self.height_spin.value()) != (
+                self._settings.width, self._settings.height)
+            self._update_size_hint()
+
+    def _update_size_hint(self):
+        suffix = ' · 输入尚未应用' if self._size_dirty else ''
+        self.size_hint.setText(f'当前尺寸：{self._settings.width} × {self._settings.height}{suffix}')
+
     def _on_apply_size(self) -> None:
+        self.width_spin.interpretText()
+        self.height_spin.interpretText()
         w, h = self.width_spin.value(), self.height_spin.value()
-        self._settings.width = w
-        self._settings.height = h
+        self._size_dirty = False
         self.size_preset_requested.emit(w, h)
-        self._emit_change()
 
     def _apply_preset(self, w: int, h: int) -> None:
         self.width_spin.setValue(w)
@@ -430,10 +455,7 @@ class SettingsContentWidget(QWidget):
         self._emit_change()
 
     def _open_data_dir(self) -> None:
-        try:
-            os.startfile(str(self._db_path.parent))
-        except Exception:
-            pass
+        self.maintenance_requested.emit('open_data')
 
 
 class SettingsWindow(FramelessGlassWindow):

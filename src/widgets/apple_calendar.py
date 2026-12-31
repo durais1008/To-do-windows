@@ -222,7 +222,7 @@ class _CalendarGrid(QWidget):
 
         # Weekday strip
         wf = QFont(painter.font())
-        wf.setPointSizeF(8.2)
+        wf.setPixelSize(int(round(TYPO.caption)))
         wf.setWeight(600)
         painter.setFont(wf)
         for col, wd in enumerate(WEEKDAYS):
@@ -240,7 +240,7 @@ class _CalendarGrid(QWidget):
 
         today = date.today()
         df = QFont(painter.font())
-        df.setPointSizeF(8.4 if self._compact else 9.2)
+        df.setPixelSize(int(round(TYPO.caption if self._compact else TYPO.callout)))
         circle_d = min(col_w - 8.0, row_h - 7.0, 21.0 if self._compact else 25.0)
 
         for idx, (d, in_month) in enumerate(self._cells):

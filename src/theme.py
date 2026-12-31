@@ -71,9 +71,9 @@ LIGHT_PALETTE = ThemePalette(
     group_bg="rgba(255, 255, 255, 0.90)",
     row_separator="rgba(60, 60, 67, 0.14)",
     text_primary="#1D1D1F",
-    text_secondary="#636366",
-    text_tertiary="#8E8E93",
-    text_completed="#AEAEB2",
+    text_secondary="#5C5C61",
+    text_tertiary="#76767C",
+    text_completed="#A1A1A6",
     accent="#007AFF",
     accent_hover="#0066D6",
     accent_pressed="#0057BF",
@@ -105,9 +105,9 @@ DARK_PALETTE = ThemePalette(
     group_bg="rgba(58, 58, 60, 0.62)",
     row_separator="rgba(255, 255, 255, 0.11)",
     text_primary="#F5F5F7",
-    text_secondary="#AEAEB2",
-    text_tertiary="#8E8E93",
-    text_completed="#636366",
+    text_secondary="#B8B8BD",
+    text_tertiary="#98989D",
+    text_completed="#6E6E73",
     accent="#0A84FF",
     accent_hover="#409CFF",
     accent_pressed="#0063D1",
@@ -125,12 +125,13 @@ def get_palette(theme_name: str) -> ThemePalette:
     return DARK_PALETTE if theme_name == "dark" else LIGHT_PALETTE
 
 
-# Windows 上没有 SF Pro / PingFang，实际落地是 Segoe UI Variable + 微软雅黑；
-# 顺序按"先在就用得上"排列，避免留给系统猜。
-FONT_FAMILY = ("'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', "
-               "'Microsoft YaHei', 'SF Pro Text', 'PingFang SC', sans-serif")
-FONT_DISPLAY = ("'Segoe UI Variable Display', 'Segoe UI', 'Microsoft YaHei UI', "
-                "'Microsoft YaHei', 'SF Pro Display', 'PingFang SC', sans-serif")
+# Windows 上没有 SF Pro / PingFang，落地用微软雅黑 UI（雅黑优先于拉丁字体：
+# 若把 Segoe 放前面，同一行里数字/字母走 Segoe、汉字走雅黑，字号和基线会忽大忽小，
+# 而且 Windows 10 并没有 Segoe UI Variable）。Noto Sans SC / Segoe 仅作后备。
+FONT_STACK = ("Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", "Segoe UI",
+              "SF Pro Text", "PingFang SC")
+FONT_FAMILY = ", ".join(f"'{name}'" for name in FONT_STACK) + ", sans-serif"
+FONT_DISPLAY = FONT_FAMILY
 
 
 def display_font(size: float, weight: int = 700, tracking: float = -0.4):
@@ -142,7 +143,7 @@ def display_font(size: float, weight: int = 700, tracking: float = -0.4):
     from PyQt6.QtGui import QFont
 
     font = QFont()
-    font.setFamilies([f.strip().strip("'") for f in FONT_DISPLAY.split(',')[:4]])
+    font.setFamilies(list(FONT_STACK))
     font.setPixelSize(max(1, int(round(size))))
     font.setWeight(QFont.Weight(weight))
     font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, tracking)
@@ -638,6 +639,7 @@ __all__ = [
     "LIGHT_PALETTE",
     "DARK_PALETTE",
     "get_palette",
+    "FONT_STACK",
     "FONT_FAMILY",
     "FONT_DISPLAY",
     "display_font",

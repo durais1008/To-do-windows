@@ -8,9 +8,10 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Optional
 
-from PyQt6.QtCore import QPropertyAnimation, QPointF, QRectF, Qt, pyqtProperty, pyqtSignal
+from PyQt6.QtCore import QEvent, QPropertyAnimation, QPointF, QRectF, Qt, pyqtProperty, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -24,7 +25,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..models import CATEGORIES, PRIORITY_LABELS, TodoItem
+from ..models import CATEGORIES, PRIORITY_LABELS, TodoItem, parse_dt
 from ..theme import ThemePalette, build_stylesheet, display_font
 from ..ui import colors, motion
 from ..ui.tokens import METRIC, RADIUS, SPACE, TYPO, px
@@ -35,6 +36,7 @@ from .custom_controls import (
     WindowsCaptionButton,
 )
 from .glass_menu import glass_menu
+from .icons import render_icon
 
 PRIORITY_DOTS = {
     0: "#8E8E93",
@@ -42,26 +44,69 @@ PRIORITY_DOTS = {
     2: "#FF3B30",
 }
 
+# 标题字重：普通与 Win 常规字重一致，重要/紧急加粗（微软雅黑 UI 没有 600 档，600 会渲染成常规）。
+TITLE_WEIGHTS = {0: 500, 1: 700, 2: 700}
+# 徽标文字：浅色主题用同色系的深一档保证对比度，深色主题用系统亮色。
+PRIORITY_INK = {
+    "light": {1: "#B45309", 2: "#C81E1E"},
+    "dark": {1: "#FF9F0A", 2: "#FF453A"},
+}
+# 达到一分钟才值得展示"用时"；秒级的 0 秒/45 秒只是噪音。
+MIN_DURATION_DISPLAY_SEC = 60
+# 一级列表里距今超过这么多天的进行中任务，改为显示记录日期。
+RELATIVE_DAYS_LIMIT = 7
+
+
+def rgba_str(color: str, alpha: int) -> str:
+    c = QColor(color)
+    return f"rgba({c.red()}, {c.green()}, {c.blue()}, {alpha / 255:.3f})"
+
+
+def meta_time_text(item: TodoItem, today: Optional[date] = None) -> str:
+    """一级列表只保留有判断价值的时间。
+
+    - 已完成：完成时刻 + 用时（不足一分钟不显示）；
+    - 仅归档：归档时刻；
+    - 进行中：只在"不是今天新建"时提示——昨天/几天前记录、或具体的记录日期。
+      当天新建的任务不显示时间，"记录 15:40" 不提供任何决策信息。
+    完整时间戳仍保留在悬停提示和详情弹窗里。
+    """
+    today = today or date.today()
+    if item.completed_at:
+        text = f"完成 {item.completed_short()}"
+        seconds = item.duration_seconds()
+        if seconds is not None and seconds >= MIN_DURATION_DISPLAY_SEC:
+            text += f" · 用时 {item.duration_text()}"
+        return text
+    if item.status == "archived" and item.archived_at:
+        return f"归档 {item.archived_short()}"
+    created = parse_dt(item.created_at)
+    if not created:
+        return ""
+    days = (today - created.date()).days
+    if days <= 0:
+        return ""
+    if days == 1:
+        return "昨天记录"
+    if days < RELATIVE_DAYS_LIMIT:
+        return f"{days} 天前记录"
+    return f"记录于 {item.created_short()}"
+
+# 每个操作按钮 24×24 的可点区域（保持原来 74px 的总宽，不挤占标题），
+# 里面放 15px 的线性图标，比旧的手绘 8px 线条大近一倍。
 ACTION_ICON_SIZE = 24
 ACTION_ICON_GAP = 1
+ACTION_GLYPH_SIZE = 15
 # 状态变化的闪现时长：比常规动效长一些，因为它要跨越一次布局重排。
 FLASH_MS = 460
 
 
-def _stroke(painter: QPainter, x1: float, y1: float, x2: float, y2: float) -> None:
-    """统一走 QPointF 重载。
-
-    ``QPainter.drawLine`` 还有 ``(int, int, int, int)`` 的重载，
-    传四个 float 会命中整数版本并在 Qt 内部断言失败，进程直接退出。
-    """
-    painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
-
-
 class RowActionBar(QWidget):
-    """行内操作条：三个矢量图标，整体按进度淡入并右移。
+    """行内操作条：三个线性图标（编辑 / 归档或恢复 / 删除），整体按进度淡入。
 
-    自绘而不是叠三个 QPushButton，是为了让"滑入"这个动作只改一个进度值：
-    不给每行挂 QGraphicsOpacityEffect，也不触发布局重算。
+    图标用 SVG 路径渲染，换主题只需改颜色；自绘而不是叠三个 QPushButton，
+    是为了让"出现/隐藏"只改一个进度值，不给每行挂 QGraphicsOpacityEffect，
+    也不触发布局重算。
     """
 
     triggered = pyqtSignal(str)
@@ -115,35 +160,45 @@ class RowActionBar(QWidget):
     def _kinds(self) -> tuple[str, ...]:
         return ("edit", "restore" if self._archived else "archive", "delete")
 
-    def _index_at(self, x: float) -> int:
-        if x < 0 or x >= self.width():
-            return -1
-        step = ACTION_ICON_SIZE + ACTION_ICON_GAP
-        idx = int(x // step)
-        if idx >= len(self._kinds()) or x - idx * step > ACTION_ICON_SIZE:
-            return -1
-        return idx
+    def _tips(self) -> dict[str, str]:
+        if self._archived:
+            return {"edit": "编辑内容与备注", "restore": "恢复为进行中待办", "delete": "移至回收站"}
+        return {"edit": "编辑内容与备注", "archive": "归档到数据库", "delete": "移至回收站"}
+
+    def _cell(self, idx: int) -> QRectF:
+        return QRectF(idx * (ACTION_ICON_SIZE + ACTION_ICON_GAP), 0, ACTION_ICON_SIZE, ACTION_ICON_SIZE)
+
+    def _index_at(self, pos: QPointF) -> int:
+        for idx in range(len(self._kinds())):
+            cell = self._cell(idx)
+            if cell.left() <= pos.x() < cell.right() and cell.top() <= pos.y() < cell.bottom():
+                return idx
+        return -1
 
     def mouseMoveEvent(self, event) -> None:
-        idx = self._index_at(event.position().x())
+        idx = self._index_at(event.position())
         if idx != self._hover_index:
             self._hover_index = idx
             self.setCursor(
                 Qt.CursorShape.PointingHandCursor if idx >= 0 else Qt.CursorShape.ArrowCursor
             )
+            kinds = self._kinds()
+            self.setToolTip(self._tips().get(kinds[idx], "") if idx >= 0 else "")
             self.update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:
         if self._hover_index != -1 or self._pressed_index != -1:
             self._hover_index = self._pressed_index = -1
+            self.setToolTip("")
             self.update()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            idx = self._index_at(event.position().x())
-            if idx >= 0:
+            self._pressed_index = -1
+            idx = self._index_at(event.position())
+            if idx >= 0 and not self.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents):
                 self._pressed_index = idx
                 self.update()
                 event.accept()
@@ -155,72 +210,50 @@ class RowActionBar(QWidget):
             idx = self._pressed_index
             self._pressed_index = -1
             self.update()
-            if idx == self._index_at(event.position().x()):
+            event.accept()
+            if idx == self._index_at(event.position()):
                 self.triggered.emit(self._kinds()[idx])
-                event.accept()
-                return
+            return
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, event) -> None:
         if self._progress <= 0.01:
             return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         p = self._palette
         painter.setOpacity(self._progress)
-
-        step = ACTION_ICON_SIZE + ACTION_ICON_GAP
+        dpr = self.devicePixelRatioF()
         for idx, kind in enumerate(self._kinds()):
-            x = idx * step
-            cell = QRectF(x, 0, ACTION_ICON_SIZE, ACTION_ICON_SIZE)
+            cell = self._cell(idx)
             hovered = idx == self._hover_index
             pressed = idx == self._pressed_index
+            active = hovered or pressed
             is_delete = kind == "delete"
 
-            if hovered or pressed:
+            if active:
                 if is_delete:
                     fill = QColor(p.red)
-                    fill.setAlpha(46 if pressed else 30)
+                    fill.setAlpha(52 if pressed else 34)
                 else:
-                    fill = QColor(118, 118, 128, 58 if pressed else 34)
+                    fill = QColor(118, 118, 128, 64 if pressed else 40)
                     if p.is_dark:
-                        fill.setAlpha(84 if pressed else 60)
+                        fill.setAlpha(96 if pressed else 66)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(fill)
-                painter.drawRoundedRect(cell, RADIUS.chip, RADIUS.chip)
+                painter.drawRoundedRect(cell.adjusted(1, 1, -1, -1), RADIUS.chip, RADIUS.chip)
 
             if is_delete:
-                color = QColor(p.red if (hovered or pressed) else p.text_tertiary)
+                color = p.red if active else p.text_secondary
             else:
-                color = QColor(p.text_primary if (hovered or pressed) else p.text_tertiary)
+                color = p.text_primary if active else p.text_secondary
 
-            cx, cy = cell.center().x(), cell.center().y()
-            pen = QPen(color, 1.35, Qt.PenStyle.SolidLine,
-                       Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-
-            if kind == "edit":
-                # 一支斜放的笔：笔杆 + 笔尖
-                _stroke(painter, cx - 3.4, cy + 3.4, cx + 2.6, cy - 2.6)
-                _stroke(painter, cx + 2.6, cy - 2.6, cx + 4.0, cy - 1.2)
-                _stroke(painter, cx - 3.4, cy + 3.4, cx - 1.6, cy + 3.4)
-            elif kind == "archive":
-                # 收纳盒：一个开口的托盘加一条上沿
-                _stroke(painter, cx - 4.2, cy - 2.6, cx + 4.2, cy - 2.6)
-                _stroke(painter, cx - 3.2, cy - 2.6, cx - 4.2, cy + 1.4)
-                _stroke(painter, cx + 3.2, cy - 2.6, cx + 4.2, cy + 1.4)
-                _stroke(painter, cx - 4.2, cy + 1.4, cx - 4.2, cy + 3.4)
-                _stroke(painter, cx + 4.2, cy + 1.4, cx + 4.2, cy + 3.4)
-                _stroke(painter, cx - 4.2, cy + 3.4, cx + 4.2, cy + 3.4)
-            elif kind == "restore":
-                # 回到列表：一个向上的箭头压在短横线上
-                _stroke(painter, cx, cy + 3.6, cx, cy - 3.2)
-                _stroke(painter, cx - 3.2, cy, cx, cy - 3.2)
-                _stroke(painter, cx, cy - 3.2, cx + 3.2, cy)
-            else:
-                _stroke(painter, cx - 3.2, cy - 3.2, cx + 3.2, cy + 3.2)
-                _stroke(painter, cx + 3.2, cy - 3.2, cx - 3.2, cy + 3.2)
+            pix = render_icon(kind, color, ACTION_GLYPH_SIZE, dpr)
+            if pix is not None:
+                gw, gh = pix.width() / pix.devicePixelRatio(), pix.height() / pix.devicePixelRatio()
+                painter.drawPixmap(
+                    QPointF(cell.center().x() - gw / 2.0, cell.center().y() - gh / 2.0), pix
+                )
 
         painter.end()
 
@@ -229,6 +262,7 @@ class EditTodoDialog(FramelessGlassWindow):
     """Apple-style sheet dialog to edit todo text, memo, category, and priority."""
 
     saved = pyqtSignal(int, str, str, str, int)
+    closed = pyqtSignal()
 
     def __init__(self, item: TodoItem, palette: ThemePalette, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -334,6 +368,15 @@ class EditTodoDialog(FramelessGlassWindow):
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(save_btn)
         root.addLayout(btn_row)
+        self._preedit_widget = None
+        for widget in (self.title_input, self.cat_drop, self.prio_drop, self.note_edit,
+                       cancel_btn, save_btn, close_btn):
+            widget.installEventFilter(self)
+        self.setTabOrder(save_btn, close_btn)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.title_input.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def bind_service(self, service):
         self._service = service
@@ -372,12 +415,37 @@ class EditTodoDialog(FramelessGlassWindow):
             event.ignore()
             return
         super().closeEvent(event)
+        if event.isAccepted():
+            self.closed.emit()
+
+    def eventFilter(self, widget, event):
+        if event.type() == QEvent.Type.InputMethod:
+            self._preedit_widget = widget if event.preeditString() else None
+        elif event.type() == QEvent.Type.FocusOut and self._preedit_widget is widget:
+            self._preedit_widget = None
+        elif event.type() == QEvent.Type.KeyPress and self._handle_key(event):
+            return True
+        return super().eventFilter(widget, event)
+
+    def _handle_key(self, event):
+        if self._preedit_widget is not None:
+            return False
+        mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+        if event.key() == Qt.Key.Key_Escape and mods == Qt.KeyboardModifier.NoModifier:
+            action = self.close
+        elif (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and mods == Qt.KeyboardModifier.ControlModifier):
+            action = self._on_save
+        else:
+            return False
+        event.accept()
+        if not event.isAutoRepeat():
+            action()
+        return True
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape:
-            self.close()
-            return
-        super().keyPressEvent(event)
+        if not self._handle_key(event):
+            super().keyPressEvent(event)
 
     def _on_save(self) -> None:
         new_title = self.title_input.text().strip()
@@ -422,11 +490,15 @@ class TodoRowWidget(QWidget):
         self._palette = palette
         self._compact = compact
         self._editing_inline = False
+        self._inline_preedit = False
+        self._space_armed = False
         self._hover_progress = 0.0
         self._pulse = 0.0
         self._show_separator = True
 
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName(item.title)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
         self.setMouseTracking(True)
@@ -493,6 +565,8 @@ class TodoRowWidget(QWidget):
 
         self.check_btn = AppleCheckButton(checked=is_done, priority=self.item.priority, parent=self)
         self.check_btn.set_state(is_done, self.item.priority, p, animate=False)
+        self.check_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.check_btn.setFocusProxy(self)  # 旧调用方给勾选按钮回焦时，仍落在唯一的行焦点上。
         self.check_btn.clicked.connect(self._on_check_clicked)
         if self.item.status == "archived":
             self.check_btn.setToolTip("点击可恢复为待办")
@@ -511,7 +585,7 @@ class TodoRowWidget(QWidget):
         self.title_label.setStyleSheet(
             f"color: {p.text_completed if is_done else p.text_primary}; background: transparent;"
         )
-        self.title_label.setToolTip("双击可快速编辑文字")
+        self.title_label.setToolTip("双击或按 F2 改名，Shift+F10 打开操作菜单")
         center.addWidget(self.title_label)
 
         self.inline_edit = QLineEdit(self.item.title)
@@ -520,6 +594,7 @@ class TodoRowWidget(QWidget):
         self.inline_edit.setStyleSheet(f"font-size: {px(TYPO.body)}; padding: 3px 8px;")
         self.inline_edit.returnPressed.connect(self._commit_inline_edit)
         self.inline_edit.editingFinished.connect(self._finish_inline_edit)
+        self.inline_edit.installEventFilter(self)
         center.addWidget(self.inline_edit)
 
         if self.item.note:
@@ -535,51 +610,9 @@ class TodoRowWidget(QWidget):
             note_lbl.setToolTip(self.item.note)
             center.addWidget(note_lbl)
 
-        meta_row = QHBoxLayout()
-        meta_row.setContentsMargins(0, 1, 0, 0)
-        meta_row.setSpacing(SPACE.sm)
-
-        if self.item.category and self.item.category != "默认":
-            cat_badge = QLabel(self.item.category)
-            cat_badge.setStyleSheet(
-                f"background: {p.accent_soft}; color: {p.accent}; "
-                f"border-radius: {px(RADIUS.badge)}; padding: 1px 6px; "
-                f"font-size: {px(TYPO.micro)}; font-weight: 600;"
-            )
-            meta_row.addWidget(cat_badge)
-
-        if self.item.priority > 0:
-            prio_color = p.red if self.item.priority == 2 else p.orange
-            prio_badge = QLabel(PRIORITY_LABELS[self.item.priority])
-            prio_badge.setStyleSheet(
-                f"color: {prio_color}; background: transparent; "
-                f"font-size: {px(TYPO.micro)}; font-weight: 600;"
-            )
-            meta_row.addWidget(prio_badge)
-
-        time_parts = [f"记录 {self.item.created_short()}"]
-        if self.item.completed_at:
-            dur = self.item.duration_text()
-            done_str = f"完成 {self.item.completed_short()}"
-            if dur:
-                done_str += f" ({dur})"
-            time_parts.append(done_str)
-        if self.item.status == "archived" and self.item.archived_at:
-            time_parts.append(f"已归档 {self.item.archived_short()}")
-
-        time_lbl = QLabel(" · ".join(time_parts))
-        time_lbl.setStyleSheet(
-            f"color: {p.text_tertiary}; font-size: {px(TYPO.micro)}; background: transparent;"
-        )
-        time_lbl.setToolTip(
-            f"创建时间: {self.item.created_at}"
-            + (f"\n完成时间: {self.item.completed_at}" if self.item.completed_at else "")
-            + (f"\n归档时间: {self.item.archived_at}" if self.item.archived_at else "")
-        )
-        time_lbl.setWordWrap(True)
-        time_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        meta_row.addWidget(time_lbl, 1)
-        center.addLayout(meta_row)
+        meta = self._build_meta()
+        if meta is not None:
+            center.addWidget(meta)
 
         root.addLayout(center, 1)
 
@@ -591,13 +624,83 @@ class TodoRowWidget(QWidget):
         self.del_btn = self.action_bar
         root.addWidget(self.action_bar, 0, Qt.AlignmentFlag.AlignTop)
 
+    def _build_meta(self) -> Optional[QWidget]:
+        """只显示有信息量的元数据：优先级在前，其次分类，最后是有价值的时间提示。
+
+        三者都没有时整行不占位（空布局会带来多余的 1px 间距）。
+        """
+        p = self._palette
+        self.time_label = None
+        meta = QWidget(self)
+        meta.setStyleSheet("background: transparent;")
+        row = QHBoxLayout(meta)
+        row.setContentsMargins(0, 1, 0, 0)
+        row.setSpacing(SPACE.sm)
+        filled = False
+
+        if self.item.priority > 0:
+            prio_color = p.red if self.item.priority == 2 else p.orange
+            ink = PRIORITY_INK["dark" if p.is_dark else "light"][self.item.priority]
+            prio_badge = QLabel(PRIORITY_LABELS[self.item.priority], meta)
+            prio_badge.setStyleSheet(
+                f"background: {rgba_str(prio_color, 66 if p.is_dark else 38)}; color: {ink}; "
+                f"border-radius: {px(RADIUS.badge)}; padding: 1px 6px; "
+                f"font-size: {px(TYPO.micro)}; font-weight: 700;"
+            )
+            row.addWidget(prio_badge)
+            filled = True
+
+        if self.item.category and self.item.category != "默认":
+            cat_badge = QLabel(self.item.category, meta)
+            cat_badge.setStyleSheet(
+                f"background: {p.accent_soft}; color: {p.accent}; "
+                f"border-radius: {px(RADIUS.badge)}; padding: 1px 6px; "
+                f"font-size: {px(TYPO.micro)}; font-weight: 600;"
+            )
+            row.addWidget(cat_badge)
+            filled = True
+
+        time_text = meta_time_text(self.item)
+        if time_text:
+            time_lbl = QLabel(time_text, meta)
+            time_lbl.setStyleSheet(
+                f"color: {p.text_tertiary}; font-size: {px(TYPO.micro)}; background: transparent;"
+            )
+            time_lbl.setToolTip(
+                f"创建时间: {self.item.created_at}"
+                + (f"\n完成时间: {self.item.completed_at}" if self.item.completed_at else "")
+                + (f"\n归档时间: {self.item.archived_at}" if self.item.archived_at else "")
+            )
+            time_lbl.setWordWrap(True)
+            time_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            row.addWidget(time_lbl, 1)
+            filled = True
+        else:
+            # 只有徽标时把剩余宽度让给弹簧，胶囊保持自身宽度，不被拉成整行色块。
+            row.addStretch(1)
+
+        if not filled:
+            meta.deleteLater()
+            return None
+        self.time_label = time_lbl if time_text else None
+        return meta
+
     def _title_font(self, is_done: bool) -> QFont:
+        from ..theme import FONT_STACK
+
         font = QFont()
-        font.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI"])
+        font.setFamilies(list(FONT_STACK))
         font.setPixelSize(int(round(TYPO.headline)))
-        font.setWeight(QFont.Weight(400) if is_done else QFont.Weight(500))
+        weight = 400 if is_done else TITLE_WEIGHTS.get(self.item.priority, 500)
+        font.setWeight(QFont.Weight(weight))
         font.setStrikeOut(is_done)
         return font
+
+    def _emphasis_color(self) -> Optional[QColor]:
+        """优先级强调色；无优先级或已完成时返回 None。"""
+        if self.item.priority <= 0 or self.item.is_completed:
+            return None
+        return QColor(self._palette.red if self.item.priority == 2 else self._palette.orange)
 
     def _on_action(self, kind: str) -> None:
         task_id = self.item.id
@@ -613,7 +716,6 @@ class TodoRowWidget(QWidget):
     def bind_service(self, service):
         self._service = service
         self.inline_edit.textChanged.connect(self._stage_inline)
-        self.inline_edit.installEventFilter(self)
         self._draft_key = 'inline:' + self.item.uid
         if service.drafts.read(self._draft_key):
             self.title_label.setToolTip('有未提交的标题草稿，双击继续编辑')
@@ -623,12 +725,59 @@ class TodoRowWidget(QWidget):
             self._service.drafts.save_fields('inline', self._inline_base, {'title': text})
 
     def eventFilter(self, obj, event):
-        if (obj is self.inline_edit and event.type() == event.Type.KeyPress
-                and event.key() == Qt.Key.Key_Escape):
-            if self._service.drafts.clear(self._draft_key):
-                self._end_edit()
-            return True
+        if obj is self.inline_edit:
+            if event.type() == QEvent.Type.InputMethod:
+                self._inline_preedit = bool(event.preeditString())
+            elif event.type() == QEvent.Type.FocusOut:
+                self._inline_preedit = False
+            elif (event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape
+                    and event.modifiers() == Qt.KeyboardModifier.NoModifier and not self._inline_preedit):
+                if not hasattr(self, '_service') or self._service.drafts.clear(self._draft_key):
+                    self._end_edit()
+                return True
         return super().eventFilter(obj, event)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        self._space_armed = False
+        super().focusOutEvent(event)
+        self.update()
+
+    def keyPressEvent(self, event):
+        if not self.hasFocus() or self._editing_inline:
+            super().keyPressEvent(event)
+            return
+        key, mods = event.key(), event.modifiers()
+        if key == Qt.Key.Key_F2 and mods == Qt.KeyboardModifier.NoModifier:
+            action = self._start_inline_edit
+        elif ((key == Qt.Key.Key_F10 and mods == Qt.KeyboardModifier.ShiftModifier)
+              or (key == Qt.Key.Key_Menu and mods == Qt.KeyboardModifier.NoModifier)):
+            action = lambda: self._show_context_menu(self.title_label.geometry().bottomLeft())
+        elif key == Qt.Key.Key_Space and mods == Qt.KeyboardModifier.NoModifier:
+            if not event.isAutoRepeat():
+                self._space_armed = True
+            event.accept()
+            return
+        else:
+            super().keyPressEvent(event)
+            return
+        event.accept()
+        if not event.isAutoRepeat():
+            action()
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and self._space_armed:
+            event.accept()
+            if not event.isAutoRepeat():
+                self._space_armed = False
+                if (event.modifiers() == Qt.KeyboardModifier.NoModifier and self.hasFocus()
+                        and not self._editing_inline and self.check_btn.isEnabled()):
+                    self._on_check_clicked()
+            return
+        super().keyReleaseEvent(event)
 
     def _on_check_clicked(self) -> None:
         # 只由写入后的行状态决定是否打勾，写入失败时保留原画面。
@@ -666,6 +815,7 @@ class TodoRowWidget(QWidget):
         self._inline_base, pending = (self._service.drafts.restore_fields('inline', self.item)
                                       if hasattr(self, '_service') else (self.item, {}))
         self.title_label.hide()
+        self._space_armed = False
         self._reveal_actions(False)
         self.inline_edit.setText(pending.get('title', self.item.title))
         self._editing_inline = True
@@ -674,9 +824,13 @@ class TodoRowWidget(QWidget):
         self.inline_edit.selectAll()
 
     def _end_edit(self):
+        return_to_row = self.inline_edit.hasFocus() and self.isVisible()
         self._editing_inline = False
         self.inline_edit.hide()
         self.title_label.show()
+        if return_to_row:
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._reveal_actions(self.underMouse())
 
     def _commit_inline_edit(self) -> None:
         if not self._editing_inline or getattr(self, '_committing', False):
@@ -755,6 +909,16 @@ class TodoRowWidget(QWidget):
             painter.setBrush(fill)
             painter.drawRoundedRect(rect, RADIUS.row, RADIUS.row)
 
+        # 重要 / 紧急的进行中任务：一层极淡的底色 + 左侧 3px 色条，扫一眼就能分出来；
+        # 已完成的事项退回统一外观，不再抢注意力。
+        emphasis = self._emphasis_color()
+        if emphasis is not None:
+            tint = QColor(emphasis)
+            tint.setAlpha(16 if p.is_dark else 18)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(tint)
+            painter.drawRoundedRect(rect, RADIUS.row, RADIUS.row)
+
         if self._hover_progress > 0.01:
             fill = QColor(118, 118, 128)
             fill.setAlpha(int((66 if p.is_dark else 26) * self._hover_progress))
@@ -762,10 +926,20 @@ class TodoRowWidget(QWidget):
             painter.setBrush(fill)
             painter.drawRoundedRect(rect, RADIUS.row, RADIUS.row)
 
+        if emphasis is not None:
+            bar = QRectF(SPACE.xs + 0.5, 9.0, 3.0, max(8.0, self.height() - 18.0))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(emphasis)
+            painter.drawRoundedRect(bar, 1.5, 1.5)
+
         if self._show_separator:
             painter.setPen(QPen(colors.parse(p.row_separator), 1.0))
             y = self.height() - 0.5
             # 从标题文字的起始处开始，到右边距结束，和 iOS 列表的内嵌分隔线一致。
             left = float(METRIC.separator_inset + 22 + SPACE.md)
             painter.drawLine(QPointF(left, y), QPointF(self.width() - SPACE.md, y))
+        if self.hasFocus():
+            painter.setPen(QPen(QColor(p.accent), 1.5))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), RADIUS.row, RADIUS.row)
         painter.end()

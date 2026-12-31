@@ -44,7 +44,8 @@ class Integration(unittest.TestCase):
         w = self.w
         self.assertIsNone(w.inline_review)
         self.assertIsNone(w.review_win)
-        self.assertIsNone(w.inline_settings)
+        # 设置不再是主窗一级页签，只通过「⋯」菜单/托盘打开独立窗口。
+        self.assertFalse(hasattr(w, 'inline_settings'))
         self.assertIsNone(w.settings_win)
         self.assertFalse(w._watchdog_timer.isActive())
         w.todo_input.setText('先做这个')
@@ -154,7 +155,7 @@ class Integration(unittest.TestCase):
         QTest.qWait(280)
         panel = w.inline_review
         self.assertLessEqual(len(panel.findChildren(TodoRowWidget)),50)
-        w._on_tab_changed(2)
+        w._on_tab_changed(0)
         QTest.qWait(260)
         # 切页结束后不能残留过渡层：既不留下离屏快照，也不挂着 opacity effect。
         self.assertIsNone(w.pages._fade_page)
@@ -164,7 +165,7 @@ class Integration(unittest.TestCase):
         w.open_settings_window()
         w.open_review_window()
         pair = (w.settings_win,w.review_win)
-        w.inline_settings.opacity_slider.setValue(65)
+        w.settings_win.content.opacity_slider.setValue(65)
         self.assertEqual(w.settings.opacity,0.65)
         self.assertEqual(w.settings_win.content.opacity_slider.value(),65)
         QTest.qWait(340)
@@ -182,9 +183,9 @@ class Integration(unittest.TestCase):
 
     def test_settings_error_and_mirror_hidden(self):
         w = self.w
-        w._on_tab_changed(2)
+        w.open_settings_window()
         with patch('src.main_window.set_launch_at_startup', return_value=False), patch.object(w,'_show_error') as error:
-            w.inline_settings._on_startup_toggled(True)
+            w.settings_win.content._on_startup_toggled(True)
             self.assertTrue(error.called)
             self.assertFalse(w.settings.launch_at_startup)
         w.settings.always_on_top = False

@@ -47,11 +47,12 @@ class MemoryReview(ReviewMixin):
         return row["reflection"] if row else ""
 
     def add(self, title, created, *, category="工作", note="", status="active", completed=None,
-            archived=None, deleted=None, history=()):
+            archived=None, deleted=None, history=(), priority=0):
         cur = self._conn.execute("""
-            INSERT INTO todos (title, created_at, category, note, status, completed_at, archived_at, deleted_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (title, created, category, note, status, completed, archived, deleted))
+            INSERT INTO todos (title, created_at, category, note, status, completed_at, archived_at,
+                               deleted_at, priority)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (title, created, category, note, status, completed, archived, deleted, priority))
         # history 是重开前的事件；当前完成的任务也有对应事件（含迁移记录）。
         events = [*history, completed] if completed else history
         self._conn.executemany(
@@ -278,6 +279,31 @@ class TestReview(unittest.TestCase):
         for end in ("无效", "2026-03-03 12:59:59", start, "2026-03-03 13:01:00"):
             self.db.add(end, start, status="completed", completed=end)
         self.assertEqual(self.db.get_review_data()["stats"]["avg_duration_sec"], 30)
+
+    def test_sort_changes_grouping_but_not_stats_or_default(self):
+        self.db.add("普通早", "2026-02-01 08:00:00")
+        self.db.add("紧急晚", "2026-02-01 10:00:00", priority=2)
+        self.db.add("重要中", "2026-02-02 09:00:00", priority=1)
+
+        def titles(data):
+            return [(key, [item.title for item in items]) for key, items in data["by_day"]]
+
+        timeline = self.db.get_review_data(sort="timeline")
+        self.assertEqual(titles(timeline), [("2026-02-02", ["重要中"]),
+                                            ("2026-02-01", ["紧急晚", "普通早"])])
+        by_priority = self.db.get_review_data(sort="priority")
+        self.assertEqual(titles(by_priority), [("紧急", ["紧急晚"]), ("重要", ["重要中"]),
+                                               ("普通", ["普通早"])])
+        by_created = self.db.get_review_data(sort="created")
+        self.assertEqual(titles(by_created), [("2026-02-02", ["重要中"]),
+                                              ("2026-02-01", ["紧急晚", "普通早"])])
+        for data in (by_priority, by_created):
+            self.assertEqual(data["stats"], timeline["stats"])
+        # 优先级排序按页切分时分组键仍然稳定。
+        page = self.db.get_review_data(sort="priority", limit=1, offset=1)
+        self.assertEqual(titles(page), [("重要", ["重要中"])])
+        # 未知排序值回退到默认时间线。
+        self.assertEqual(self.db.get_review_data(sort="bogus")["by_day"], timeline["by_day"])
 
     def test_literal_search_category_and_status(self):
         self.db.add("50%_!", "2026-01-01 00:00:00", status="archived")

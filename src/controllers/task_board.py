@@ -11,13 +11,32 @@ class TaskBoard:
         self.db = db
         self.service = service
         self.undo_id: int | None = None
+        self.search = ''
+        self.category: str | None = None
+        self.status: str | None = None
+
+    def set_filters(self, *, search='', category=None, status=None):
+        current = (self.search, self.category, self.status)
+        new = (search.strip(), category, status)
+        self.search, self.category, self.status = new
+        return current != new
+
+    @property
+    def filtered(self):
+        return bool(self.search or self.category or self.status)
 
     # ---- 读取 ------------------------------------------------------------
-    def items(self):
-        return self.db.list_todos(statuses=['active', 'completed'])
+    def items(self, *, todo_id=None):
+        return self.db.list_todos(statuses=[self.status] if self.status else ['active', 'completed'],
+                                  search=self.search, category=self.category, todo_id=todo_id)
 
     def item(self, task_id):
         return self.db.get_todo(task_id)
+
+    def matching_item(self, task_id):
+        if not self.filtered:
+            return self.item(task_id)
+        return next(iter(self.items(todo_id=task_id)), None)
 
     def counts(self) -> dict:
         return self.db.get_counts()
@@ -28,7 +47,7 @@ class TaskBoard:
     def visible_on_main(self, item, show_completed: bool) -> bool:
         if item is None or item.is_archived:
             return False
-        if item.is_completed and not show_completed:
+        if item.is_completed and not show_completed and self.status != 'completed':
             return False
         return True
 

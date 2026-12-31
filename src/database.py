@@ -220,8 +220,11 @@ class TodoDatabase(ReviewMixin):
                 'SELECT * FROM todos WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC,id DESC LIMIT ? OFFSET ?',
                 (limit, offset))]
 
-    def list_todos(self, *, statuses=None, category=None, search='', date_from=None, date_to=None):
+    def list_todos(self, *, statuses=None, category=None, search='', date_from=None, date_to=None, todo_id=None):
         clauses, params = ['deleted_at IS NULL'], []
+        if todo_id is not None:
+            clauses.append('id=?')
+            params.append(todo_id)
         if statuses:
             clauses.append('status IN (' + ','.join('?' for _ in statuses) + ')')
             params.extend(statuses)
@@ -229,8 +232,9 @@ class TodoDatabase(ReviewMixin):
             clauses.append('category=?')
             params.append(category)
         if search.strip():
-            clauses.append('(title LIKE ? OR note LIKE ? OR category LIKE ?)')
-            params.extend([f'%{search.strip()}%'] * 3)
+            keyword = search.strip().replace('!', '!!').replace('%', '!%').replace('_', '!_')
+            clauses.append("(title LIKE ? ESCAPE '!' OR note LIKE ? ESCAPE '!' OR category LIKE ? ESCAPE '!')")
+            params.extend([f'%{keyword}%'] * 3)
         if date_from:
             clauses.append('created_at>=?')
             params.append(date_from)

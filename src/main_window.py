@@ -1,13 +1,14 @@
 """桌面待办：窗口生命周期、懒加载页面及桌面层切换。"""
 from __future__ import annotations
 
+import os
 import sys
 from ctypes import wintypes
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from PyQt6.QtCore import QAbstractNativeEventFilter, QEasingCurve, QPropertyAnimation, QRect, QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PyQt6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QLayout, QLineEdit, QMenu,
                             QPushButton, QScrollArea, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget)
 
@@ -30,8 +31,9 @@ from .widgets.custom_controls import (AnimatedStackedWidget, AppleDropdownButton
                                      DesktopLayerMirror, DotsButton, FramelessGlassWindow,
                                      WindowsWindowControls)
 from .widgets.input_shell import InputShell
+from .widgets.board_filter import BoardFilterBar
 from .widgets.review_panel import ReviewContentWidget, ReviewWindow
-from .widgets.settings_panel import SettingsContentWidget, SettingsWindow
+from .widgets.settings_panel import SettingsWindow
 from .widgets.todo_list import TodoListSurface
 from .widgets.todo_row import PRIORITY_DOTS, EditTodoDialog, TodoRowWidget
 from .widgets import sheets
@@ -87,8 +89,9 @@ class FloatingTodoWindow(FramelessGlassWindow):
         self._collapsed = False
         self._expanded_height = self.settings.height
         self._collapse_anim = self._edit_dialog = None
-        self.inline_review = self.inline_settings = self.settings_win = self.review_win = None
+        self.inline_review = self.settings_win = self.review_win = None
         self._rows = {}
+        self._refreshing_board = False
         self._last_auto_check = None
         self._today = datetime.now().date()
         self.setWindowTitle('桌面待办 · Apple Glass Todo')
@@ -123,7 +126,7 @@ class FloatingTodoWindow(FramelessGlassWindow):
         app.screenAdded.connect(self._screen_changed)
         self._apply_initial_geometry()
         self._apply_visual_theme()
-        self.service.failed.connect(self._show_error)
+        self.service.failed.connect(self._show_task_error)
         self.service.auto_archive(self.settings.auto_archive_days)
         self.service.changed.connect(self._task_changed)
         self.refresh_all()
@@ -168,31 +171,28 @@ class FloatingTodoWindow(FramelessGlassWindow):
         body = QVBoxLayout(self.body_widget)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(SPACE.md)
-        self.tab_seg = AppleSegmentedControl(['待办', '归档复盘', '设置'])
+        # 一级只放日常高频的两个视图；偏好设置是低频入口，收进「⋯」菜单（托盘菜单同样保留）。
+        self.tab_seg = AppleSegmentedControl(['待办', '归档复盘'])
         self.tab_seg.current_changed.connect(self._on_tab_changed)
         body.addWidget(self.tab_seg)
         self.pages = AnimatedStackedWidget()
         self.pages.addWidget(self._build_todo_page())
         self.pages.addWidget(QWidget())
-        self.pages.addWidget(QWidget())
         body.addWidget(self.pages, 1)
+        find = QShortcut(QKeySequence.StandardKey.Find, self)
+        find.activated.connect(self._show_board_filters)
 
         footer = QHBoxLayout()
         footer.setSpacing(SPACE.xs)
         # 右下角留出缩放提示线的位置，底栏文字不要在圆角上被裁掉或与它重叠。
         footer.setContentsMargins(0, 0, SPACE.sm, 0)
-        # 底栏只放"状态"：层级状态与当前透明度。不常用的快捷按钮（透明度加减、
-        # 复盘）已在设置与顶部分段里有正式入口，这里不再重复占用位置。
+        # 底栏只放"现在处在哪一层"这一个状态；透明度百分比是低频参数，留在设置里。
         self.status_badge = QLabel('')
         self.status_badge.setObjectName('FooterBadge')
         self.status_badge.setMinimumHeight(16)
+        self.status_badge.setToolTip('当前窗口层级，可在「⋯」菜单或偏好设置中调整')
         footer.addWidget(self.status_badge)
         footer.addStretch()
-        self.op_label = QLabel()
-        self.op_label.setObjectName('FooterHint')
-        self.op_label.setMinimumHeight(16)
-        self.op_label.setToolTip('当前背景透明度，可在设置中调整')
-        footer.addWidget(self.op_label)
         body.addLayout(footer)
         root.addWidget(self.body_widget, 1)
 
@@ -243,13 +243,38 @@ class FloatingTodoWindow(FramelessGlassWindow):
         self.archive_done_btn = self._button('归档已完成', self._archive_all_completed, 'SoftBtn')
         meta.addWidget(self.new_cat_drop)
         meta.addWidget(self.new_prio_drop)
+        self.find_btn = self._button('查找', self._show_board_filters, 'SoftBtn')
+        self.find_btn.setToolTip('查找和筛选当前清单（Ctrl+F）')
         meta.addStretch()
-        meta.addWidget(self.archive_done_btn)
+        meta.addWidget(self.find_btn)
         lay.addLayout(meta)
 
-        self.undo_btn = self._button('已移至回收站 · 撤销', self._undo_delete, 'AccentPillBtn')
+        actions = QHBoxLayout()
+        actions.setSpacing(SPACE.xs)
+        actions.addWidget(self.archive_done_btn)
+        self.undo_btn = self._button('撤销删除', self._undo_delete, 'AccentPillBtn')
         self.undo_btn.hide()
-        lay.addWidget(self.undo_btn)
+        actions.addWidget(self.undo_btn)
+        actions.addStretch()
+        lay.addLayout(actions)
+
+        self.board_filter = BoardFilterBar(self._palette, page)
+        self.board_filter.changed.connect(self._set_board_filters)
+        self.board_filter.closed.connect(self.todo_input.setFocus)
+        lay.addWidget(self.board_filter)
+
+        feedback = QHBoxLayout()
+        feedback.setSpacing(SPACE.xs)
+        self.board_feedback = QLabel()
+        self.board_feedback.setWordWrap(True)
+        self.board_feedback.setObjectName('SubSubtitle')
+        self.board_feedback.hide()
+        self.board_feedback_btn = self._button('', self._run_board_feedback_action, 'SoftBtn')
+        self.board_feedback_btn.hide()
+        self._board_feedback_action = None
+        feedback.addWidget(self.board_feedback, 1)
+        feedback.addWidget(self.board_feedback_btn)
+        lay.addLayout(feedback)
 
         self.todo_scroll = QScrollArea()
         self.todo_scroll.setWidgetResizable(True)
@@ -264,8 +289,21 @@ class FloatingTodoWindow(FramelessGlassWindow):
         )
         self.empty_label = QLabel('此刻清净无事\n\n在上方输入待办，按 Enter 保存')
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.empty_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.board_empty_actions = QWidget()
+        empty_actions = QHBoxLayout(self.board_empty_actions)
+        empty_actions.setContentsMargins(0, 0, 0, 0)
+        empty_actions.addStretch()
+        self.empty_data_btn = self._button('打开数据目录', self._open_data_dir, 'SoftBtn')
+        self.empty_reset_btn = self._button('清除筛选', self.board_filter.clear, 'SoftBtn')
+        empty_actions.addWidget(self.empty_data_btn)
+        empty_actions.addWidget(self.empty_reset_btn)
+        empty_actions.addStretch()
+        self.board_empty_actions.hide()
         self.todo_list_layout.addWidget(self.divider)
         self.todo_list_layout.addWidget(self.empty_label)
+        self.todo_list_layout.addWidget(self.board_empty_actions)
         self.todo_list_layout.addStretch()
         lay.addWidget(self.todo_scroll, 1)
         return page
@@ -309,29 +347,36 @@ class FloatingTodoWindow(FramelessGlassWindow):
         content.archive_now_requested.connect(self._archive_all_completed)
         content.maintenance_requested.connect(self._maintenance)
 
-    def _on_tab_changed(self, idx):
+    def _on_tab_changed(self, idx, *, animate=True):
         if idx == 1:
-            if self.inline_review is None:
-                self.inline_review = ReviewContentWidget(self.review_controller, self._palette, compact=True, parent=self)
-                self.inline_review.popout_requested.connect(self.open_review_window)
-                self.inline_review.edit_todo_requested.connect(self._open_edit_dialog)
-                self._install_page(1, self.inline_review)
-            self.inline_review.refresh()
-        elif idx == 2:
-            if self.inline_settings is None:
-                self.inline_settings = SettingsContentWidget(self.settings, self.db.db_path, self._palette, parent=self)
-                self._wire_settings(self.inline_settings)
-                self._install_page(2, self.inline_settings)
-            self.inline_settings.sync_from_settings(self.settings)
+            self._ensure_inline_review().refresh()
         if self.pages.currentIndex() == 1 and idx != 1:
             self.notes.flush()
-        self.pages.set_current_index_animated(idx, animate=True)
+        self.pages.set_current_index_animated(idx, animate=animate)
 
-    def open_review_window(self):
+    def _ensure_inline_review(self):
+        if self.inline_review is None:
+            self.inline_review = ReviewContentWidget(self.review_controller, self._palette, compact=True, parent=self)
+            self.inline_review.popout_requested.connect(lambda: self.open_review_window(from_inline=True))
+            self.inline_review.edit_todo_requested.connect(self._open_edit_dialog)
+            self._install_page(1, self.inline_review)
+        return self.inline_review
+
+    def _show_archived(self):
+        page = self._ensure_inline_review()
+        page.open_archived()
+        page.ensure_rows()
+        self.tab_seg.set_current_index(1, animate=True)
+        self.pages.set_current_index_animated(1, animate=True)
+
+    def open_review_window(self, *, from_inline=False):
         if self.review_win is None:
             self.review_win = ReviewWindow(self.review_controller, self._palette, self.settings.corner_radius)
             self.review_win.content.edit_todo_requested.connect(self._open_edit_dialog)
-        self.review_win.content.refresh()
+        if from_inline and self.inline_review is not None:
+            self.review_win.content.apply_context(self.inline_review.capture_context())
+        else:
+            self.review_win.content.refresh()
         self._show_window(self.review_win)
 
     def open_settings_window(self):
@@ -356,8 +401,45 @@ class FloatingTodoWindow(FramelessGlassWindow):
         win.raise_()
         win.activateWindow()
 
+    def _show_board_filters(self):
+        if self._collapsed:
+            self._toggle_collapse(False)
+        if self.pages.currentIndex() != 0:
+            self.tab_seg.set_current_index(0, animate=False)
+            self._on_tab_changed(0, animate=False)
+        self.board_filter.reveal()
+
+    def _set_board_filters(self, filters):
+        if self.board.set_filters(**filters):
+            self._show_board_feedback('')
+            self.refresh_all()
+
+    def _show_board_feedback(self, text, button='', action=None):
+        self.board_feedback.setText(text)
+        self.board_feedback.setVisible(bool(text))
+        self._board_feedback_action = action
+        self.board_feedback_btn.setText(button)
+        self.board_feedback_btn.setVisible(bool(button and action))
+
+    def _run_board_feedback_action(self):
+        if self._board_feedback_action:
+            self._board_feedback_action()
+
+    def _open_data_dir(self):
+        path = self.db.db_path
+        try:
+            if path == Path(':memory:'):
+                raise OSError('内存数据库没有数据目录')
+            os.startfile(str(path.parent.resolve()))
+        except OSError as exc:
+            report('open_directory', exc)
+            self._show_error('无法打开当前数据目录，请在偏好设置里核对位置。')
+
     def _maintenance(self, operation):
-        self.maintenance.run(operation)
+        if operation == 'open_data':
+            self._open_data_dir()
+        else:
+            self.maintenance.run(operation)
 
     def _stop_background_timers(self):
         """恢复备份前停下所有周期任务，避免用到已被替换的数据库。"""
@@ -367,6 +449,12 @@ class FloatingTodoWindow(FramelessGlassWindow):
 
     def _show_error(self, text):
         sheets.alert(QApplication.activeWindow() or self, '桌面待办', text, palette=self._palette)
+
+    def _show_task_error(self, text):
+        if self.isActiveWindow() and self.pages.currentIndex() == 0 and not self._collapsed:
+            self._show_board_feedback(text)
+        else:
+            self._show_error(text)
 
     # 增量维护主列表：只替换变更行，不重新创建无关控件。
     def _insert_row(self, item):
@@ -384,7 +472,7 @@ class FloatingTodoWindow(FramelessGlassWindow):
         row.category_changed.connect(lambda key, v: self.board.update(key, category=v))
         layout = self.todo_list_layout
         pivot = layout.indexOf(self.divider)
-        left, right = (pivot + 1, layout.count() - 2) if item.is_completed else (0, pivot)
+        left, right = (pivot + 1, layout.indexOf(self.empty_label)) if item.is_completed else (0, pivot)
         rank = (item.priority, item.created_at, item.id)
         while left < right:
             mid = (left + right) // 2
@@ -395,8 +483,8 @@ class FloatingTodoWindow(FramelessGlassWindow):
                 right = mid
         layout.insertWidget(left, row)
         self._rows[item.id] = row
-        # 分隔线只出现在同组相邻行之间，插入后重排一次。
-        self.todo_list_container.refresh_chrome()
+        if not self._refreshing_board:
+            self.todo_list_container.refresh_chrome()
 
     def _remove_row(self, task_id):
         old = self._rows.pop(task_id, None)
@@ -404,23 +492,50 @@ class FloatingTodoWindow(FramelessGlassWindow):
             self.todo_list_layout.removeWidget(old)
             old.hide()
             old.deleteLater()
-            self.todo_list_container.refresh_chrome()
+            if not self._refreshing_board:
+                self.todo_list_container.refresh_chrome()
 
     def _update_counts(self):
         c = self.board.counts()
-        self.tab_seg.set_labels([f"待办 ({c['active']})", f"归档复盘 ({c['archived']})", '设置'])
-        self.archive_done_btn.setText(f"归档已完成 ({c['completed']})")
+        self.tab_seg.set_labels([f"待办 ({c['active']})", f"归档复盘 ({c['archived']})"])
+        prefix = '归档全部已完成' if self.board.filtered else '归档已完成'
+        self.archive_done_btn.setText(f"{prefix} ({c['completed']})")
         self.archive_done_btn.setVisible(c['completed'] > 0)
-        self.divider.setText(f"已完成 · {c['completed']} 项")
-        self.divider.setVisible(bool(c['completed'] and self.settings.show_completed_in_main))
-        self.empty_label.setVisible(not self._rows)
+        visible_done = sum(row.item.is_completed for row in self._rows.values()) if self.board.filtered else (
+            c['completed'] if self.settings.show_completed_in_main else 0)
+        self.divider.setText(f"已完成 · {visible_done} 项")
+        self.divider.setVisible(bool(visible_done))
+        self.board_filter.set_count(len(self._rows))
+        empty = not self._rows
+        empty_db = c['total'] == 0 and not self.board.filtered
+        if self.board.filtered:
+            self.empty_label.setText('没有匹配的待办。试试清除筛选，或换个关键词。')
+        elif empty_db:
+            self.empty_label.setText('当前数据里还没有待办。换包后看不到旧记录？请先核对数据目录。')
+        elif c['archived']:
+            self.empty_label.setText('当前清单为空。已归档任务可在「归档复盘」中查看。')
+        else:
+            self.empty_label.setText('当前没有显示的待办。按 Enter 添加一条。')
+        self.empty_label.setVisible(empty)
+        self.empty_data_btn.setVisible(empty_db)
+        self.empty_reset_btn.setVisible(self.board.filtered)
+        self.board_empty_actions.setVisible(empty and (empty_db or self.board.filtered))
 
     def refresh_all(self):
-        for key in list(self._rows):
-            self._remove_row(key)
-        for item in self.board.items():
-            self._insert_row(item)
+        bar = self.todo_scroll.verticalScrollBar()
+        position = bar.value()
+        self._refreshing_board = True
+        try:
+            for key in list(self._rows):
+                self._remove_row(key)
+            for item in self.board.items():
+                self._insert_row(item)
+        finally:
+            self._refreshing_board = False
+            self.todo_list_container.refresh_chrome()
         self._update_counts()
+        self.todo_list_layout.activate()
+        bar.setValue(position)
         self._refresh_visible_reviews()
         self._queue_mirror()
 
@@ -431,23 +546,55 @@ class FloatingTodoWindow(FramelessGlassWindow):
             self.undo_btn.show()
         elif action == 'undelete' and was_undo and self.board.undo_id is None:
             self.undo_btn.hide()
+        row = None
+        actual = None
         if key:
+            old = self._rows.get(key)
+            focus = QApplication.focusWidget()
+            had_focus = old is not None and (focus is old or (focus is not None and old.isAncestorOf(focus)))
+            siblings = self.todo_list_container.row_widgets() if had_focus else []
+            index = siblings.index(old) if had_focus else 0
             self._remove_row(key)
-            self._insert_row(self.board.item(key))
-            # 新增和完成都会让这一行换位置，闪一下说明"它去哪了"。
-            if action in ('add', 'toggle'):
-                row = self._rows.get(key)
-                if row is not None:
-                    row.flash_change()
-                    if action == 'add':
-                        self._scroll_row_into_view(row)
+            matching = self.board.matching_item(key)
+            actual = matching or (self.board.item(key) if self.board.filtered else None)
+            self._insert_row(matching)
+            row = self._rows.get(key)
+            if row is not None and action in ('add', 'toggle', 'edit'):
+                row.flash_change()
+                if action == 'add':
+                    self._scroll_row_into_view(row)
+            if had_focus:
+                siblings = self.todo_list_container.row_widgets()
+                target = row or (siblings[min(index, len(siblings) - 1)] if siblings else None)
+                (target.check_btn if target else self.todo_input).setFocus()
         else:
             still_completed = self.board.completed_ids()
-            for task_id, row in list(self._rows.items()):
-                if row.item.is_completed and task_id not in still_completed:
+            for task_id, old in list(self._rows.items()):
+                if old.item.is_completed and task_id not in still_completed:
                     self._remove_row(task_id)
-        if action != 'edit':
+        if action != 'edit' or self.board.filtered:
             self._update_counts()
+        if action == 'add':
+            if row is not None:
+                self._show_board_feedback('已添加。')
+            elif self.board.filtered:
+                self._show_board_feedback('已添加，但不符合当前筛选。', '清除筛选', self.board_filter.clear)
+        elif action == 'archive':
+            self._show_board_feedback('已归档。', '查看归档', self._show_archived)
+        elif action == 'delete':
+            self._show_board_feedback('已移至回收站。')
+        elif action == 'toggle' and actual is not None:
+            text = '已完成。' if actual.is_completed else '已恢复进行中。'
+            if row is None and self.board.filtered:
+                self._show_board_feedback(text + '不符合当前筛选。', '清除筛选', self.board_filter.clear)
+            elif row is None and actual.is_completed and not self.settings.show_completed_in_main:
+                self._show_board_feedback(text + '清单已隐藏完成项。', '偏好设置', self.open_settings_window)
+            else:
+                self._show_board_feedback(text)
+        elif action == 'edit':
+            self._show_board_feedback('已保存。')
+        elif action in ('restore', 'undelete'):
+            self._show_board_feedback('已找回任务。')
         self._review_timer.start(0)
         self._queue_mirror()
         if not self._backup_timer.isActive():
@@ -482,9 +629,17 @@ class FloatingTodoWindow(FramelessGlassWindow):
         self.board.update(task_id, title=text)
 
     def _archive_all_completed(self):
+        if self.board.filtered:
+            count = self.board.counts()['completed']
+            if not count or not sheets.ask(self, '归档全部已完成',
+                    f'这会归档全清单的 {count} 条已完成任务，包括当前筛选未显示的任务。',
+                    ok='归档全部', palette=self._palette):
+                return
         n = self.board.archive_completed()
         if n:
-            self._notify(f'已归档 {n} 项，可在归档复盘中查看。')
+            self._show_board_feedback(f'已归档 {n} 项。', '查看归档', self._show_archived)
+            if not self.isVisible() or self.pages.currentIndex() != 0:
+                self._notify(f'已归档 {n} 项，可在归档复盘中查看。')
 
     def _open_edit_dialog(self, task_id):
         self.editing.open(task_id)
@@ -526,13 +681,13 @@ class FloatingTodoWindow(FramelessGlassWindow):
     def _apply_window_size(self, w, h):
         if self._collapsed:
             self._toggle_collapse(False)
-        self.setGeometry(fit_window(self, QRect(self.x(), self.y(), max(300, w), max(380, h)), anchor=self))
-        self._expanded_height = self.height()
+        target = fit_window(self, QRect(self.x(), self.y(), max(300, w), max(380, h)), anchor=self)
+        self.setGeometry(target)
+        actual = self.geometry()
+        self._on_geometry_finished(actual.x(), actual.y(), actual.width(), actual.height())
         self._queue_mirror()
 
     def _sync_settings_views(self):
-        if self.inline_settings:
-            self.inline_settings.sync_from_settings(self.settings)
         if self.settings_win:
             self.settings_win.content.sync_from_settings(self.settings)
 
@@ -546,8 +701,9 @@ class FloatingTodoWindow(FramelessGlassWindow):
         for control in [self.tab_seg, self.win_controls, self.input_shell, self.more_btn,
                         self.new_cat_drop, self.new_prio_drop]:
             control.set_palette(p)
+        self.board_filter.apply_theme(p)
         self.todo_list_container.set_palette(p)
-        for content in (self.inline_settings, self.inline_review):
+        for content in (self.inline_review,):
             if content:
                 content.apply_theme(p)
         for win in (self.review_win, self.settings_win):
@@ -564,8 +720,6 @@ class FloatingTodoWindow(FramelessGlassWindow):
             f"color: {p.text_tertiary}; font-size: {px(TYPO.caption)}; "
             f"padding: {SPACE.md}px {SPACE.xs}px {SPACE.xs}px {SPACE.xs}px; background: transparent;"
         )
-        self.op_label.setStyleSheet(f'color:{p.text_tertiary};font-size:{px(TYPO.caption)};')
-        self.op_label.setText(f'{s.opacity:.0%}')
         self._update_layer_indicators()
 
     def _update_layer_indicators(self):
@@ -605,7 +759,6 @@ class FloatingTodoWindow(FramelessGlassWindow):
         else:
             self.set_glass_style(self._palette, s.opacity, s.corner_radius)
             self.set_drag_locked(s.pinned_lock_pos)
-            self.op_label.setText(f'{s.opacity:.0%}')
             if prev.corner_radius != s.corner_radius:
                 for win in (self.settings_win, self.review_win):
                     if win:

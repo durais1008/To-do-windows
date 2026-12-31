@@ -39,6 +39,7 @@ from PyQt6.QtWidgets import (
 
 from ..theme import ThemePalette, get_palette
 from ..ui import motion
+from ..ui.tokens import TYPO
 
 
 def paint_apple_glass_background(
@@ -477,7 +478,7 @@ class AppleSegmentedControl(QWidget):
         idle = QColor(p.text_secondary)
         active = QColor(p.text_primary)
         font = painter.font()
-        font.setPointSizeF(9.3)
+        font.setPixelSize(int(round(TYPO.callout)))
         font.setWeight(500)
         painter.setFont(font)
         for idx, text in enumerate(self._labels):
@@ -511,6 +512,9 @@ class AppleDropdownPopup(QWidget):
         self._items: List[Tuple[str, Any, Optional[str]]] = []  # (label, data, optional hex dot)
         self._selected_idx = 0
         self._hovered_idx = -1
+        self._pressed_idx = -1
+        self._keyboard_idx = -1
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._palette = get_palette("light")
         self._anim_group: Optional[QParallelAnimationGroup] = None
         self._closing = False
@@ -524,7 +528,7 @@ class AppleDropdownPopup(QWidget):
     ) -> None:
         self._items = list(items)
         self._selected_idx = selected_idx
-        self._hovered_idx = -1
+        self._hovered_idx = self._pressed_idx = self._keyboard_idx = -1
         self._palette = palette
         self._closing = False
 
@@ -554,6 +558,7 @@ class AppleDropdownPopup(QWidget):
         self.move(start_pos)
         self.setWindowOpacity(0.0)
         self.show()
+        self.setFocus(Qt.FocusReason.PopupFocusReason)
 
         if self._anim_group:
             self._anim_group.stop()
@@ -576,33 +581,87 @@ class AppleDropdownPopup(QWidget):
         self._anim_group = grp
         grp.start()
 
-    def _row_at(self, y: float) -> int:
-        idx = int((y - self.PAD) // self.ROW_H)
-        return idx if 0 <= idx < len(self._items) else -1
+    def _row_rect(self, idx: int) -> QRect:
+        return QRect(self.PAD, self.PAD + idx * self.ROW_H, self.width() - self.PAD * 2, self.ROW_H)
+
+    def _row_at(self, pos: QPointF) -> int:
+        idx = int((pos.y() - self.PAD) // self.ROW_H)
+        if 0 <= idx < len(self._items):
+            row = self._row_rect(idx)
+            if row.x() <= pos.x() < row.x() + row.width():
+                return idx
+        return -1
 
     def mouseMoveEvent(self, event) -> None:
-        idx = self._row_at(event.position().y())
-        if idx != self._hovered_idx:
+        idx = self._row_at(event.position())
+        if idx != self._hovered_idx or self._keyboard_idx >= 0:
+            self._keyboard_idx = -1
             self._hovered_idx = idx
             self.setCursor(Qt.CursorShape.PointingHandCursor if idx >= 0 else Qt.CursorShape.ArrowCursor)
             self.update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:
-        self._hovered_idx = -1
+        self._hovered_idx = self._pressed_idx = -1
         self.update()
         super().leaveEvent(event)
 
-    def mouseReleaseEvent(self, event) -> None:
+    def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            idx = self._row_at(event.position().y())
-            if idx >= 0:
-                self._selected_idx = idx
-                self.item_selected.emit(idx)
+            self._pressed_idx = self._row_at(event.position())
+            if self._pressed_idx >= 0:
+                event.accept()
+                return
+            if not self.rect().contains(event.pos()):
                 self.hide()
                 event.accept()
                 return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed_idx >= 0:
+            idx, self._pressed_idx = self._pressed_idx, -1
+            event.accept()
+            if idx == self._row_at(event.position()):
+                self._choose(idx)
+            return
         super().mouseReleaseEvent(event)
+
+    def _choose(self, idx: int) -> None:
+        self._selected_idx = idx
+        self.hide()
+        self.item_selected.emit(idx)
+
+    def keyPressEvent(self, event) -> None:
+        mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+        key = event.key()
+        if mods != Qt.KeyboardModifier.NoModifier:
+            super().keyPressEvent(event)
+            return
+        if key == Qt.Key.Key_Escape:
+            event.accept()
+            self.hide()
+            return
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End,
+                   Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space) and self._items:
+            event.accept()
+            idx = self._keyboard_idx if self._keyboard_idx >= 0 else self._selected_idx
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+                if not event.isAutoRepeat():
+                    self._choose(idx)
+                return
+            last = len(self._items) - 1
+            if key == Qt.Key.Key_Home:
+                idx = 0
+            elif key == Qt.Key.Key_End:
+                idx = last
+            else:
+                idx += 1 if key == Qt.Key.Key_Down else -1
+            self._hovered_idx = -1
+            self._keyboard_idx = max(0, min(last, idx))
+            self.update()
+            return
+        super().keyPressEvent(event)
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
@@ -619,11 +678,11 @@ class AppleDropdownPopup(QWidget):
         paint_apple_glass_background(painter, rect, p, 0.96, 13, draw_resize_grip=False)
 
         font = painter.font()
-        font.setPointSizeF(9.2)
+        font.setPixelSize(int(round(TYPO.callout)))
 
         for idx, (label, _, dot_hex) in enumerate(self._items):
-            row_rect = QRectF(self.PAD, self.PAD + idx * self.ROW_H, self.width() - self.PAD * 2, self.ROW_H)
-            is_hover = idx == self._hovered_idx
+            row_rect = QRectF(self._row_rect(idx))
+            is_hover = idx == self._hovered_idx or idx == self._keyboard_idx
             is_sel = idx == self._selected_idx
 
             if is_hover:
@@ -735,6 +794,13 @@ class AppleDropdownButton(QPushButton):
         self.updateGeometry()
         self.update()
 
+    def set_fixed_prefix(self, text: str) -> None:
+        """只改按钮上显示的文字，不改变选中项；用于把长选项压成固定短标签。"""
+        if self._fixed_prefix != text:
+            self._fixed_prefix = text
+            self.updateGeometry()
+            self.update()
+
     def set_palette(self, palette: ThemePalette) -> None:
         self._palette = palette
         self.update()
@@ -811,6 +877,17 @@ class AppleDropdownButton(QPushButton):
         self._chev_anim.setEndValue(target_angle)
         self._chev_anim.start()
 
+    def keyPressEvent(self, event) -> None:
+        mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+        if ((mods == Qt.KeyboardModifier.NoModifier and event.key() in
+             (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Up, Qt.Key.Key_Down))
+                or (mods == Qt.KeyboardModifier.AltModifier and event.key() == Qt.Key.Key_Down)):
+            event.accept()
+            if not event.isAutoRepeat() and not self._popup_open:
+                self._toggle_popup()
+            return
+        super().keyPressEvent(event)
+
     def _toggle_popup(self) -> None:
         if self._popup.isVisible():
             self._popup.hide()
@@ -842,11 +919,16 @@ class AppleDropdownButton(QPushButton):
         p = self._palette
         t = max(self._hover_progress, 1.0 if self._popup_open else 0.0)
 
+        focused = self.hasFocus() or self._popup_open
         if self._borderless:
             if t > 0.01:
                 bg = QColor(118, 118, 128, int((66 if p.is_dark else 34) * t))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(bg)
+                painter.drawRoundedRect(rect, 8.0, 8.0)
+            if focused:
+                painter.setPen(QPen(QColor(p.accent), 1.25))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRoundedRect(rect, 8.0, 8.0)
         else:
             # Pill background
@@ -858,11 +940,11 @@ class AppleDropdownButton(QPushButton):
                 int(base_bg.blue() + (hover_bg.blue() - base_bg.blue()) * t),
                 int(base_bg.alpha() + (hover_bg.alpha() - base_bg.alpha()) * t),
             )
-            border_col = QColor(p.accent) if self._popup_open else (
+            border_col = QColor(p.accent) if focused else (
                 QColor(255, 255, 255, int(30 + 28 * t)) if p.is_dark else QColor(0, 0, 0, int(22 + 24 * t))
             )
             painter.setBrush(fill)
-            painter.setPen(QPen(border_col, 1.25 if self._popup_open else 1.0))
+            painter.setPen(QPen(border_col, 1.25 if focused else 1.0))
             painter.drawRoundedRect(rect, 9.0, 9.0)
 
         # Leading dot (optional)
@@ -881,7 +963,7 @@ class AppleDropdownButton(QPushButton):
         # Text
         display = self._fixed_prefix or self.current_text()
         font = painter.font()
-        font.setPointSizeF(8.9 if self._borderless else 9.0)
+        font.setPixelSize(int(round(TYPO.subhead)))
         font.setWeight(600 if self._borderless else 500)
         painter.setFont(font)
         text_col = QColor(p.accent if self._popup_open else (p.text_primary if not self._borderless else (p.text_primary if t > 0.5 else p.text_secondary)))
