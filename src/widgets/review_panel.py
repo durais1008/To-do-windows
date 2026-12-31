@@ -5,15 +5,12 @@ from __future__ import annotations
 from datetime import date, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
-from weakref import WeakValueDictionary
 
 from PyQt6.QtCore import (
-    QEasingCurve, QPropertyAnimation, QSignalBlocker, Qt, QTimer, pyqtSignal,
+    QPropertyAnimation, QSignalBlocker, Qt, QTimer, pyqtSignal,
 )
 from PyQt6.QtWidgets import (
     QCheckBox,
-    QComboBox,
-    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -21,7 +18,6 @@ from PyQt6.QtWidgets import (
     QLayout,
     QLineEdit,
     QMenu,
-    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -32,10 +28,12 @@ from PyQt6.QtWidgets import (
     QWidgetAction,
 )
 
+from ..controllers.note_session import NoteKey, NoteSession
 from ..models import CATEGORIES, TodoItem
 from ..review import period_bounds
-from ..review_export import ReviewExport
-from ..theme import ThemePalette, build_stylesheet
+from ..theme import ThemePalette, build_stylesheet, display_font
+from ..ui import motion
+from ..ui.tokens import TYPO, px
 from .apple_calendar import AppleCalendarWidget
 from .custom_controls import (
     AppleDropdownButton,
@@ -43,12 +41,13 @@ from .custom_controls import (
     FramelessGlassWindow,
     WindowsCaptionButton,
 )
-from .note_session import NoteKey, NoteSession
+from . import sheets
+from .glass_menu import glass_menu
+from .sheets import GlassSheet
 from .todo_row import TodoRowWidget
 
 if TYPE_CHECKING:
-    from ..database import TodoDatabase
-    from ..task_service import TaskService
+    from ..controllers.review_controller import ReviewController
 
 
 class ReviewContentWidget(QWidget):
@@ -58,23 +57,16 @@ class ReviewContentWidget(QWidget):
     edit_todo_requested = pyqtSignal(int)
     PAGE_SIZE = 50
     MAX_PAGES = 3
-    # 同一库的内嵌页与独立窗不能同时发起导出（包括选择路径的嵌套事件循环）。
-    _export_owners = WeakValueDictionary()
 
     def __init__(
         self,
-        db: TodoDatabase,
+        controller: "ReviewController",
         palette: ThemePalette,
         compact: bool = True,
         parent: Optional[QWidget] = None,
-        *,
-        service: TaskService,
-        notes: NoteSession,
     ):
         super().__init__(parent)
-        self.db = db
-        self.service = service
-        self.notes = notes
+        self.controller = controller
         self._palette = palette
         self._compact = compact
         self._range_index = 0
@@ -85,11 +77,12 @@ class ReviewContentWidget(QWidget):
         self._offset = 0
         self._window_start = 0
         self._rows_released = False
-        self._export_job: ReviewExport | None = None
-        self._export_token = None
-        self._export_timer = QTimer(self)
-        self._export_timer.setInterval(30)
-        self._export_timer.timeout.connect(self._finish_export)
+        self.exporter = controller.export_session(self)
+        self.exporter.started.connect(self._on_export_started)
+        self.exporter.cancelling.connect(self._on_export_cancelling)
+        self.exporter.succeeded.connect(self._on_export_succeeded)
+        self.exporter.failed.connect(self._on_export_failed)
+        self.exporter.finished.connect(self._on_export_finished)
         self._cal_anim: QPropertyAnimation | None = None
         self.apple_calendar: AppleCalendarWidget | None = None
         self._month_summary = {}
@@ -99,9 +92,9 @@ class ReviewContentWidget(QWidget):
         self._search_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._search_timer.timeout.connect(self._filters_changed)
         self._build_ui()
-        self.notes.edited.connect(self._on_note_edited)
-        self.notes.saved.connect(self._on_note_saved)
-        self.notes.failed.connect(self._update_save_error)
+        controller.note_edited.connect(self._on_note_edited)
+        controller.note_saved.connect(self._on_note_saved)
+        controller.note_failed.connect(self._update_save_error)
         self.apply_theme(palette)
         self._update_save_error()
 
@@ -118,7 +111,7 @@ class ReviewContentWidget(QWidget):
 
         if self._compact:
             self.popout_btn = QPushButton("独立大屏")
-            self.popout_btn.setObjectName("AccentPillBtn")
+            self.popout_btn.setObjectName("SoftBtn")
             self.popout_btn.setToolTip("打开独立复盘窗口，带日历与完整复盘笔记")
             self.popout_btn.clicked.connect(self.popout_requested.emit)
             range_row.addWidget(self.popout_btn)
@@ -205,7 +198,7 @@ class ReviewContentWidget(QWidget):
         # 独立于心得卡片：紧凑页展开日历后仍能看到错误并重试其他周期的草稿。
         self.retry_btn = QPushButton("保存失败，已保留草稿 · 点击重试")
         self.retry_btn.setObjectName("SoftBtn")
-        self.retry_btn.clicked.connect(self.notes.flush)
+        self.retry_btn.clicked.connect(self.controller.flush_notes)
         root.addWidget(self.retry_btn)
 
         self.reflection_card = QFrame()
@@ -217,12 +210,14 @@ class ReviewContentWidget(QWidget):
         ref_top = QHBoxLayout()
         ref_top.setSpacing(4)
         self.ref_title_lbl = QLabel("复盘心得")
-        self.ref_title_lbl.setStyleSheet("font-size: 12px; font-weight: 700; background: transparent;")
+        self.ref_title_lbl.setStyleSheet(
+            f"font-size: {px(TYPO.headline)}; font-weight: 600; background: transparent;"
+        )
         self.ref_title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.ref_saved_lbl = QLabel("")
         self.ref_saved_lbl.setObjectName("RefSavedHint")
         self.legacy_btn = QPushButton("旧版")
-        self.legacy_btn.setObjectName("SoftBtn")
+        self.legacy_btn.setObjectName("IconBtn")
         self.legacy_btn.setToolTip("只读回阅旧版周、月复盘心得")
         self.legacy_btn.clicked.connect(self._show_legacy_notes)
         self.save_ref_btn = QPushButton("保存复盘")
@@ -235,9 +230,6 @@ class ReviewContentWidget(QWidget):
         self._build_export_menu()
         self.save_ref_btn.setEnabled(False)
         self.export_btn.setEnabled(False)
-        if self._compact:
-            for button in (self.legacy_btn, self.export_btn, self.save_ref_btn):
-                button.setStyleSheet("padding: 5px 6px; font-size: 11px;")
         ref_top.addWidget(self.ref_title_lbl, 1)
         ref_top.addWidget(self.ref_saved_lbl)
         ref_top.addWidget(self.legacy_btn)
@@ -276,6 +268,7 @@ class ReviewContentWidget(QWidget):
         self.range_seg.set_palette(palette)
         self.status_drop.set_palette(palette)
         self.cat_drop.set_palette(palette)
+        glass_menu(self.export_menu, palette)
         if self.apple_calendar:
             self.apple_calendar.set_palette(palette)
         self.progress.setStyleSheet(
@@ -292,11 +285,12 @@ class ReviewContentWidget(QWidget):
             """
         )
         for lbl in self.findChildren(QLabel, "StatValue"):
-            lbl.setStyleSheet(
-                f"color: {palette.text_primary}; font-size: 14px; font-weight: 700; background: transparent;"
-            )
+            lbl.setFont(display_font(TYPO.title, 700, -0.3))
+            lbl.setStyleSheet(f"color: {palette.text_primary}; background: transparent;")
         for lbl in self.findChildren(QLabel, "StatLabel"):
-            lbl.setStyleSheet(f"color: {palette.text_secondary}; font-size: 10px; background: transparent;")
+            lbl.setStyleSheet(
+                f"color: {palette.text_secondary}; font-size: {px(TYPO.caption)}; background: transparent;"
+            )
         self.ref_saved_lbl.setStyleSheet(
             f"color: {palette.green}; font-size: 10.5px; font-weight: 600; background: transparent;"
         )
@@ -341,10 +335,10 @@ class ReviewContentWidget(QWidget):
             finish()
             return
         anim = QPropertyAnimation(self.calendar_holder, b"maximumHeight", self)
-        anim.setDuration(220)
+        anim.setDuration(motion.ms(motion.MOVE))
         anim.setStartValue(self.calendar_holder.height())
         anim.setEndValue(self.apple_calendar.ideal_height() if visible else 0)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setEasingCurve(motion.CURVE)
         self.calendar_holder.setMinimumHeight(0)
         anim.finished.connect(finish)
         self._cal_anim = anim
@@ -354,7 +348,7 @@ class ReviewContentWidget(QWidget):
         if self._range_index != 4:
             return
         y, m = self.apple_calendar.current_year_month()
-        self._month_summary = self.db.get_month_day_summary(y, m, **self._filters())
+        self._month_summary = self.controller.query_month(y, m, self._filters())
         self.apple_calendar.set_month_summary(self._month_summary, direction=direction)
         if not self._cal_anim or self._cal_anim.state() != QPropertyAnimation.State.Running:
             self.calendar_holder.setFixedHeight(self.apple_calendar.ideal_height())
@@ -413,10 +407,10 @@ class ReviewContentWidget(QWidget):
         self.ref_title_lbl.setToolTip(self.ref_title_lbl.text())
         if self._note_key == (kind, key):
             return
-        text = self.notes.read((kind, key))
+        text = self.controller.read_note((kind, key))
         self._note_key = (kind, key)
         self._set_note_text(text)
-        self.ref_saved_lbl.setText("待保存" if self.notes.pending(self._note_key) else "")
+        self.ref_saved_lbl.setText("待保存" if self.controller.pending_note(self._note_key) else "")
         self.reflection_edit.setReadOnly(False)
         self.save_ref_btn.setEnabled(True)
         self.export_btn.setEnabled(True)
@@ -447,9 +441,7 @@ class ReviewContentWidget(QWidget):
     def _load_page(self, offset: int) -> None:
         if self._rows_released:
             return
-        d_from, d_to = self._period[:2]
-        data = self.db.get_review_data(date_from=d_from, date_to=d_to, limit=self.PAGE_SIZE,
-                                       offset=offset, **self._filters())
+        data = self.controller.query_page(self._period, self._filters(), self.PAGE_SIZE, offset)
         stats = data["stats"]
         self.stat_total[1].setText(str(stats["total"]))
         self.stat_done[1].setText(str(stats["done_count"]))
@@ -514,16 +506,8 @@ class ReviewContentWidget(QWidget):
         self._day_header.setText(f"{day}{suffix.get(day, '')}  ({previous_count + len(items)})")
         for item in items:
             row = TodoRowWidget(item, self._palette, compact=True, parent=self.list_container)
-            if hasattr(self.service, "bind_row"):
-                self.service.bind_row(row)
-            row.toggle_requested.connect(self.service.toggle)
-            row.inline_renamed.connect(lambda key, text: self.service.update(key, title=text))
+            self.controller.attach_row(row)
             row.edit_requested.connect(self.edit_todo_requested.emit)
-            row.archive_requested.connect(self.service.archive)
-            row.restore_requested.connect(self.service.restore)
-            row.delete_requested.connect(self.service.delete)
-            row.priority_changed.connect(lambda key, value: self.service.update(key, priority=value))
-            row.category_changed.connect(lambda key, value: self.service.update(key, category=value))
             self.list_layout.insertWidget(self.list_layout.count() - 1, row)
 
     def _set_note_text(self, text: str) -> None:
@@ -533,7 +517,7 @@ class ReviewContentWidget(QWidget):
 
     def _draft_changed(self) -> None:
         if self._note_key is not None:
-            self.notes.edit(self._note_key, self.reflection_edit.toPlainText())
+            self.controller.edit_note(self._note_key, self.reflection_edit.toPlainText())
 
     def _on_note_edited(self, key: NoteKey, text: str) -> None:
         if key == self._note_key:
@@ -556,14 +540,14 @@ class ReviewContentWidget(QWidget):
                 self.apple_calendar.set_month_summary(self._month_summary)
 
     def _update_save_error(self) -> None:
-        errors = self.notes.errors()
+        errors = self.controller.note_errors()
         self.retry_btn.setVisible(bool(errors))
         self.retry_btn.setToolTip("\n".join(f"{kind}/{key}：{msg}" for (kind, key), msg in errors.items()))
         if self._note_key in errors:
             self.ref_saved_lbl.setText("保存失败")
 
     def _save_current(self) -> bool:
-        return self._note_key is None or self.notes.save(self._note_key)
+        return self.controller.save_note(self._note_key)
 
     def _save_reflection(self) -> None:
         if self._save_current():
@@ -597,23 +581,25 @@ class ReviewContentWidget(QWidget):
 
     def _show_legacy_notes(self) -> None:
         # 周、月旧键均存于 day 命名空间，只读展示，不做推测迁移。
-        entries = self.db.legacy_notes()
-        dialog = QDialog(self)
-        dialog.setWindowTitle("旧版周 / 月复盘 · 只读")
-        dialog.resize(420, 320)
-        lay = QVBoxLayout(dialog)
-        selector = QComboBox()
+        entries = self.controller.legacy_notes()
+        dialog = GlassSheet(self, self._palette, "旧版周 / 月复盘 · 只读", width=440)
+        selector = AppleDropdownButton(dialog)
+        selector.set_palette(self._palette)
+        selector.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         viewer = QTextEdit()
         viewer.setReadOnly(True)
+        viewer.setMinimumHeight(240)
         for key, text in entries:
-            selector.addItem(f"{'周' if key.startswith('week-') else '月'}复盘 · {key}", text)
+            selector.add_item(f"{'周' if key.startswith('week-') else '月'}复盘 · {key}", text)
         if entries:
-            selector.currentIndexChanged.connect(lambda: viewer.setPlainText(selector.currentData()))
-            viewer.setPlainText(selector.currentData())
-            lay.addWidget(selector)
+            selector.current_changed.connect(
+                lambda _idx: viewer.setPlainText(selector.current_data() or "")
+            )
+            viewer.setPlainText(selector.current_data() or "")
+            dialog.body.addWidget(selector)
         else:
             viewer.setPlaceholderText("暂无旧版周、月复盘心得")
-        lay.addWidget(viewer)
+        dialog.body.addWidget(viewer)
         dialog.exec()
         dialog.deleteLater()
 
@@ -621,6 +607,7 @@ class ReviewContentWidget(QWidget):
         self.export_menu = QMenu(self)
         action = QWidgetAction(self.export_menu)
         box = QWidget()
+        box.setObjectName("SheetBody")
         layout = QVBoxLayout(box)
         layout.setSpacing(6)
         layout.addWidget(QLabel("默认导出标题、分类、优先级、状态及按日统计。\n仅本次额外包含："))
@@ -641,6 +628,7 @@ class ReviewContentWidget(QWidget):
         action.setDefaultWidget(box)
         self.export_menu.addAction(action)
         self.export_menu.aboutToHide.connect(self._reset_export_checks)
+        glass_menu(self.export_menu, self._palette)
 
     def _reset_export_checks(self) -> None:
         for check in self.export_checks.values():
@@ -660,61 +648,46 @@ class ReviewContentWidget(QWidget):
         self._export_markdown(**options)
 
     def export_in_progress(self) -> bool:
-        return self._export_token is not None
+        return self.exporter.in_progress
 
     def cancel_export(self, *, wait: bool = True) -> None:
         """主窗退出/恢复备份前默认等待清理。普通隐藏和按钮取消不阻塞界面。"""
         self.export_menu.close()
-        job = self._export_job
-        if job is not None:
-            job.cancel()
-            if not wait and job.running():
-                self.export_btn.setText("取消中…")
-                self.export_btn.setEnabled(False)
-                return
-        if self.export_in_progress():
-            self._reset_export()
+        self.exporter.cancel(wait=wait)
 
-    def _reset_export(self) -> None:
-        self._export_timer.stop()
-        job = self._export_job
-        self._export_job = self._export_token = None
-        self._export_owners.pop(id(self.db), None)
+    # ---- 导出状态由 ExportSession 驱动，这里只负责界面呈现 -----------------
+    def _on_export_started(self) -> None:
+        self.export_btn.setText("取消导出")
+
+    def _on_export_cancelling(self) -> None:
+        self.export_btn.setText("取消中…")
+        self.export_btn.setEnabled(False)
+
+    def _on_export_succeeded(self) -> None:
+        self.ref_saved_lbl.setText("已导出")
+
+    def _on_export_failed(self, message: str) -> None:
+        sheets.alert(self, "导出失败", f"未能导出复盘报告。\n{message}", palette=self._palette)
+
+    def _on_export_finished(self) -> None:
         self.export_btn.setText("导出 MD")
         self.export_btn.setEnabled(self._period is not None)
-        if job is not None:
-            self.destroyed.disconnect(job.discard)
-            job.discard()
-
-    def _finish_export(self) -> None:
-        job = self._export_job
-        if job is None or job.running():
-            return
-        try:
-            try:
-                if job.publish():
-                    self.ref_saved_lbl.setText("已导出")
-            finally:
-                self._reset_export()
-        except Exception as exc:
-            from ..diagnostics import report
-            report('export', exc)
-            QMessageBox.warning(self, "导出失败", f"未能导出复盘报告。\n{exc}")
 
     def _export_markdown(
         self, *, include_reflection: bool = False, include_notes: bool = False,
         include_times: bool = False, include_search: bool = False,
     ) -> None:
-        if self._period is None or self.export_in_progress():
+        if self._period is None or self.exporter.in_progress:
             return
-        if id(self.db) in self._export_owners:
+        if self.exporter.busy_elsewhere():
             self.ref_saved_lbl.setText("另一窗口导出中")
             return
         if include_reflection is True and not self._save_current():
             return
+        if not self.exporter.reserve():
+            return
         # 在文件对话框的嵌套事件循环之前固定周期和筛选。关闭、取消后即使选到路径也不能写。
-        token = self._export_token = object()
-        self._export_owners[id(self.db)] = self
+        token = self.exporter.token()
         d_from, d_to, label, kind, key = self._period
         options = dict(date_from=d_from, date_to=d_to, range_label=label, reflection_type=kind,
                        reflection_key=key, include_reflection=include_reflection, include_notes=include_notes,
@@ -723,35 +696,28 @@ class ReviewContentWidget(QWidget):
             path, _ = QFileDialog.getSaveFileName(
                 self, "导出复盘报告 (Markdown)", f"待办复盘_{date.today():%Y%m%d}.md", "Markdown 文件 (*.md)"
             )
-            if not path or token is not self._export_token:
+            if not path or not self.exporter.is_current(token):
                 return
             target = Path(path)
             if not target.suffix:
                 target = target.with_suffix(".md")
-                if target.exists() and QMessageBox.question(
+                if target.exists() and not sheets.ask(
                     self, "确认覆盖", f"{target.name} 已存在，是否覆盖？",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
-                ) != QMessageBox.StandardButton.Yes:
+                    ok="覆盖", cancel="取消", danger=True, palette=self._palette,
+                ):
                     return
-            if token is not self._export_token:
+            if not self.exporter.is_current(token):
                 return
-            database = Path(self.db.db_path)
-            job = self._export_job = ReviewExport(database, target)
-            self.destroyed.connect(job.discard)
-            if database == Path(":memory:"):
-                job.stage((self.db.export_review_markdown(**options),))
-                self._finish_export()
-            else:
-                self.export_btn.setText("取消导出")
-                job.start(options)
-                self._export_timer.start()
+            if self.exporter.launch(token, options, target) == 'sync':
+                self.exporter.finish()
         except Exception as exc:
-            if token is self._export_token:
-                self._reset_export()
-                QMessageBox.warning(self, "导出失败", f"未能导出复盘报告。\n{exc}")
+            if self.exporter.is_current(token):
+                self.exporter.reset()
+                sheets.alert(self, "导出失败", f"未能导出复盘报告。\n{exc}", palette=self._palette)
         finally:
-            if token is self._export_token and self._export_job is None:
-                self._reset_export()
+            if self.exporter.is_current(token) and not self.exporter.has_job:
+                self.exporter.reset()
+
 
 
 class ReviewWindow(FramelessGlassWindow):
@@ -759,13 +725,10 @@ class ReviewWindow(FramelessGlassWindow):
 
     def __init__(
         self,
-        db: TodoDatabase,
+        controller: "ReviewController",
         palette: ThemePalette,
         corner_radius: int = 20,
         parent: Optional[QWidget] = None,
-        *,
-        service: TaskService,
-        notes: NoteSession,
     ):
         super().__init__(parent)
         self.setWindowTitle("归档与复盘中心 · 待办浮窗")
@@ -798,7 +761,7 @@ class ReviewWindow(FramelessGlassWindow):
         header.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignTop)
         root.addLayout(header)
 
-        self.content = ReviewContentWidget(db, palette, compact=False, parent=self, service=service, notes=notes)
+        self.content = ReviewContentWidget(controller, palette, compact=False, parent=self)
         root.addWidget(self.content, 1)
         self.apply_theme(palette, corner_radius)
 

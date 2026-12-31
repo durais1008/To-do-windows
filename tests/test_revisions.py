@@ -13,7 +13,7 @@ os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PyQt6.QtCore import Qt, QCoreApplication, QEvent
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QMessageBox
+from PyQt6.QtWidgets import QApplication
 from src import diagnostics
 from src.database import EditConflict, TodoDatabase
 from src.main_window import FloatingTodoWindow
@@ -126,7 +126,7 @@ class Editing(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.path=Path(self.tmp.name)/'isolated.db'
-        warnings=patch.object(QMessageBox,'warning',return_value=QMessageBox.StandardButton.Ok)
+        warnings=patch('src.widgets.sheets.alert')
         self.warning=warnings.start()
         self.addCleanup(warnings.stop)
         self.start()
@@ -171,12 +171,12 @@ class Editing(unittest.TestCase):
         editor=self.w._edit_dialog
         editor.title_input.setText('本地标题')
         self.w.service.update(a.id,title='外部标题')
-        with patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.No):
+        with patch('src.widgets.sheets.ask',return_value=False):
             editor._on_save()
         self.assertTrue(editor.isVisible())
         self.assertEqual(self.db.get_todo(a.id).title,'外部标题')
         self.assertEqual(editor.title_input.text(),'本地标题')
-        with patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.Yes):
+        with patch('src.widgets.sheets.ask',return_value=True):
             editor._on_save()
         editor._on_save()
         self.assertEqual(self.db.get_todo(a.id).title,'本地标题')

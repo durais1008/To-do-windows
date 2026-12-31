@@ -1,9 +1,19 @@
-"""负责新建、详情编辑、切换及冲突处理，不向其他窗口提交旧快照。"""
+"""普通任务输入与详情编辑的控制器。
+
+负责：把输入框/下拉框的状态写入 DraftBook、提交新建、打开详情面板、
+以及并发修改时的冲突比较与用户确认。界面（输入框、EditTodoDialog）只负责
+显示和发信号，不再自己拼草稿键或判断冲突。
+"""
+from __future__ import annotations
+
 from dataclasses import replace
+
 from PyQt6.QtCore import QSignalBlocker
-from PyQt6.QtWidgets import QApplication, QMessageBox
+from PyQt6.QtWidgets import QApplication
+
 from ..window_geometry import fit_window
-from .todo_row import EditTodoDialog
+from ..widgets import sheets
+from ..widgets.todo_row import EditTodoDialog
 
 
 class TaskEditing:
@@ -84,11 +94,10 @@ class TaskEditing:
         conflicts = [k for k in changes if getattr(latest, k) != getattr(base, k)]
         labels = {'title': '标题', 'note': '备注', 'category': '分类', 'priority': '优先级'}
         msg = '、'.join(labels[k] for k in conflicts)
-        if QMessageBox.question(dlg, '同一字段已修改',
-                f'{msg}已有更新。保留这里的输入，并在下次点保存时替换这些新值吗？\n选择“否”不会修改任务。',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
-            dlg._base = replace(base, revision=latest.revision, **{k: getattr(latest,k) for k in conflicts})
+        if sheets.ask(dlg, '同一字段已修改',
+                f'{msg}已有更新。保留这里的输入，并在下次点保存时替换这些新值吗？\n选择「取消」不会修改任务。',
+                ok='替换这些新值', cancel='取消', palette=w._palette):
+            dlg._base = replace(base, revision=latest.revision, **{k: getattr(latest, k) for k in conflicts})
             dlg._stage()
             dlg.status_lbl.setText('请再次保存')
 

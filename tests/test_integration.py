@@ -156,8 +156,11 @@ class Integration(unittest.TestCase):
         self.assertLessEqual(len(panel.findChildren(TodoRowWidget)),50)
         w._on_tab_changed(2)
         QTest.qWait(260)
-        self.assertTrue(w.pages._overlay._old_pix.isNull())
-        self.assertTrue(w.pages._overlay._new_pix.isNull())
+        # 切页结束后不能残留过渡层：既不留下离屏快照，也不挂着 opacity effect。
+        self.assertIsNone(w.pages._fade_page)
+        self.assertIsNone(w.pages._fade_anim)
+        for i in range(w.pages.count()):
+            self.assertIsNone(w.pages.widget(i).graphicsEffect())
         w.open_settings_window()
         w.open_review_window()
         pair = (w.settings_win,w.review_win)

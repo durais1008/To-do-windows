@@ -20,13 +20,15 @@ if str(ROOT) not in sys.path:
 
 from PyQt6.QtCore import QCoreApplication, QEvent, QPropertyAnimation, QTimer
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QComboBox, QDialog, QFileDialog, QMessageBox, QTextEdit, QWidget
+from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QTextEdit, QWidget
+from src.widgets.custom_controls import AppleDropdownButton
 
 from src.database import TodoDatabase
 from src.review import iter_review_markdown, period_bounds
 from src.review_export import ReviewExport
 from src.task_service import TaskService
 from src.theme import get_palette
+from src.controllers import ReviewController
 from src.widgets.review_panel import NoteSession, ReviewContentWidget, ReviewWindow
 from src.widgets.todo_row import TodoRowWidget
 
@@ -43,13 +45,14 @@ class TestReviewNotes(unittest.TestCase):
         self.service = TaskService(self.db)
         self.light = get_palette("light")
         self.today = date.today().isoformat()
-        self.panel = ReviewContentWidget(self.db, self.light, service=self.service, notes=self.notes)
-        self.window = ReviewWindow(self.db, self.light, service=self.service, notes=self.notes)
+        self.controller = ReviewController(self.db, self.service, self.notes)
+        self.panel = ReviewContentWidget(self.controller, self.light)
+        self.window = ReviewWindow(self.controller, self.light)
         self.other = self.window.content
 
     def tearDown(self):
         self.notes.flush()
-        for obj in (self.panel, self.window, self.notes, self.service):
+        for obj in (self.panel, self.window, self.controller, self.notes, self.service):
             obj.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.db.close()
@@ -57,7 +60,7 @@ class TestReviewNotes(unittest.TestCase):
     def test_lazy_construction_theme_and_list_do_not_read_or_reset_note(self):
         db = Mock()
         notes = NoteSession(db)
-        window = ReviewWindow(db, self.light, service=self.service, notes=notes)
+        window = ReviewWindow(ReviewController(db, self.service, notes), self.light)
         window.apply_theme(get_palette("dark"))
         self.assertEqual(db.mock_calls, [])
         self.assertIsNone(window.content.apple_calendar)
@@ -228,7 +231,7 @@ class TestReviewNotes(unittest.TestCase):
         p = self.panel
         p.refresh()
         with patch.object(QFileDialog, "getSaveFileName", return_value=("backups/test.sqlite3", "")), \
-                patch.object(QMessageBox, "warning") as warning, patch.object(ReviewExport, "stage") as output:
+                patch('src.widgets.sheets.alert') as warning, patch.object(ReviewExport, "stage") as output:
             p._export_markdown()
             warning.assert_called_once()
             output.assert_not_called()
@@ -289,11 +292,11 @@ class TestReviewNotes(unittest.TestCase):
         viewed = {}
 
         def inspect(dialog):
-            selector, viewer = dialog.findChild(QComboBox), dialog.findChild(QTextEdit)
+            selector, viewer = dialog.findChild(AppleDropdownButton), dialog.findChild(QTextEdit)
             self.assertTrue(viewer.isReadOnly())
             for i in range(selector.count()):
-                selector.setCurrentIndex(i)
-                viewed[selector.currentText()] = viewer.toPlainText()
+                selector.set_current_index(i, emit_signal=True)
+                viewed[selector.current_text()] = viewer.toPlainText()
 
         with patch.object(QDialog, "exec", inspect):
             p._show_legacy_notes()
@@ -417,7 +420,7 @@ class TestReviewNotes(unittest.TestCase):
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         animations = [a for a in p.findChildren(QPropertyAnimation) if a.targetObject() is p.calendar_holder]
         self.assertLessEqual(len(animations), 1)
-        QTest.qWait(270)
+        QTest.qWait(420)
         self.assertTrue(p.calendar_holder.isHidden())
 
 

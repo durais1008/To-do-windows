@@ -6,8 +6,6 @@ import math
 from typing import Any, List, Optional, Tuple
 
 from PyQt6.QtCore import (
-    QAbstractAnimation,
-    QEasingCurve,
     QParallelAnimationGroup,
     QPoint,
     QPointF,
@@ -30,6 +28,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QPushButton,
     QSizePolicy,
@@ -39,6 +38,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..theme import ThemePalette, get_palette
+from ..ui import motion
 
 
 def paint_apple_glass_background(
@@ -112,8 +112,8 @@ class WindowsCaptionButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._hover_anim = QPropertyAnimation(self, b"hoverProgress", self)
-        self._hover_anim.setDuration(130)
-        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.setDuration(motion.ms(motion.INSTANT))
+        self._hover_anim.setEasingCurve(motion.CURVE)
 
     def _get_hover(self) -> float:
         return self._hover_progress
@@ -267,12 +267,12 @@ class AppleSwitch(QWidget):
         self._active_color = QColor("#34C759")
         self._inactive_color = QColor(120, 120, 128, 72)
 
-        self.setFixedSize(44, 24)
+        self.setFixedSize(43, 26)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._anim = QPropertyAnimation(self, b"offset", self)
-        self._anim.setDuration(190)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setDuration(motion.ms(motion.MOVE))
+        self._anim.setEasingCurve(motion.CURVE)
 
     def _get_offset(self) -> float:
         return self._offset
@@ -351,15 +351,17 @@ class AppleSegmentedControl(QWidget):
         self._labels = list(labels)
         self._current_index = 0
         self._indicator_pos = 0.0
+        self._hovered_index = -1
         self._palette = get_palette("light")
 
         self.setFixedHeight(32)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
 
         self._anim = QPropertyAnimation(self, b"indicatorPos", self)
-        self._anim.setDuration(220)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setDuration(motion.ms(motion.MOVE))
+        self._anim.setEasingCurve(motion.CURVE)
 
     def _get_indicator_pos(self) -> float:
         return self._indicator_pos
@@ -393,12 +395,36 @@ class AppleSegmentedControl(QWidget):
             self._anim.stop()
             self._anim.setStartValue(self._indicator_pos)
             self._anim.setEndValue(float(idx))
+            self._anim.setEasingCurve(motion.CURVE)
+            self._anim.setDuration(motion.ms(motion.MOVE))
             self._anim.start()
         else:
             self._indicator_pos = float(idx)
             self.update()
         if changed and emit_signal:
             self.current_changed.emit(idx)
+
+    def _index_at(self, x: float) -> int:
+        if not self._labels and not self.width():
+            return -1
+        count = len(self._labels)
+        if count <= 0:
+            return -1
+        seg_w = self.width() / count
+        return max(0, min(count - 1, int(x // seg_w)))
+
+    def mouseMoveEvent(self, event) -> None:
+        idx = self._index_at(event.position().x())
+        if idx != self._hovered_index:
+            self._hovered_index = idx
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._hovered_index != -1:
+            self._hovered_index = -1
+            self.update()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._labels:
@@ -418,34 +444,46 @@ class AppleSegmentedControl(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         w, h = float(self.width()), float(self.height())
-        track_color = QColor(118, 118, 128, 66 if self._palette.is_dark else 32)
+        p = self._palette
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(track_color)
-        painter.drawRoundedRect(QRectF(0, 0, w, h), 10.0, 10.0)
+        painter.setBrush(QColor(118, 118, 128, 52 if p.is_dark else 32))
+        painter.drawRoundedRect(QRectF(0, 0, w, h), 9.0, 9.0)
 
-        pad = 3.0
+        pad = 2.5
         n = len(self._labels)
         seg_w = (w - pad * 2.0) / n
+
+        # 悬停：只在未选中的段上铺一层极轻的底色，选中的段由指示块表达。
+        if 0 <= self._hovered_index < n and self._hovered_index != self._current_index:
+            hover_rect = QRectF(pad + seg_w * self._hovered_index, pad, seg_w, h - pad * 2.0)
+            painter.setBrush(QColor(255, 255, 255, 56 if p.is_dark else 96))
+            painter.drawRoundedRect(hover_rect, 7.5, 7.5)
+
         pill_x = pad + seg_w * self._indicator_pos
         pill_rect = QRectF(pill_x, pad, seg_w, h - pad * 2.0)
 
-        if not self._palette.is_dark:
-            painter.setBrush(QColor(0, 0, 0, 16))
-            painter.drawRoundedRect(pill_rect.translated(0, 0.8), 7.5, 7.5)
-            painter.setBrush(QColor(255, 255, 255, 245))
+        # 选中块：更亮的底 + 一道极浅阴影，表示"浮起来"，不用强调色填充。
+        if not p.is_dark:
+            painter.setBrush(QColor(0, 0, 0, 14))
+            painter.drawRoundedRect(pill_rect.translated(0, 0.7), 7.5, 7.5)
+            painter.setBrush(QColor(255, 255, 255, 246))
         else:
-            painter.setBrush(QColor(99, 99, 102, 190))
+            painter.setBrush(QColor(0, 0, 0, 70))
+            painter.drawRoundedRect(pill_rect.translated(0, 0.7), 7.5, 7.5)
+            painter.setBrush(QColor(99, 99, 102, 240))
         painter.drawRoundedRect(pill_rect, 7.5, 7.5)
 
+        # 文字颜色随指示块位置插值：滑动过程中两段颜色连续过渡，不是硬切。
+        idle = QColor(p.text_secondary)
+        active = QColor(p.text_primary)
         font = painter.font()
         font.setPointSizeF(9.3)
+        font.setWeight(500)
+        painter.setFont(font)
         for idx, text in enumerate(self._labels):
             cell = QRectF(pad + seg_w * idx, 0, seg_w, h)
-            is_active = idx == self._current_index
-            font.setWeight(600 if is_active else 500)
-            painter.setFont(font)
-            color = QColor(self._palette.text_primary if is_active else self._palette.text_secondary)
-            painter.setPen(color)
+            weight = 1.0 - min(1.0, abs(float(idx) - self._indicator_pos))
+            painter.setPen(motion.mix(idle, active, weight))
             painter.drawText(cell, Qt.AlignmentFlag.AlignCenter, text)
 
         painter.end()
@@ -522,16 +560,16 @@ class AppleDropdownPopup(QWidget):
         grp = QParallelAnimationGroup()
 
         pos_anim = QPropertyAnimation(self, b"pos", grp)
-        pos_anim.setDuration(190)
+        pos_anim.setDuration(motion.ms(motion.MOVE))
         pos_anim.setStartValue(start_pos)
         pos_anim.setEndValue(end_pos)
-        pos_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        pos_anim.setEasingCurve(motion.CURVE)
 
         op_anim = QPropertyAnimation(self, b"windowOpacity", grp)
-        op_anim.setDuration(175)
+        op_anim.setDuration(motion.ms(motion.STANDARD))
         op_anim.setStartValue(0.0)
         op_anim.setEndValue(1.0)
-        op_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        op_anim.setEasingCurve(motion.CURVE)
 
         grp.addAnimation(pos_anim)
         grp.addAnimation(op_anim)
@@ -656,12 +694,12 @@ class AppleDropdownButton(QPushButton):
         self._popup.closed.connect(self._on_popup_closed)
 
         self._chev_anim = QPropertyAnimation(self, b"chevronAngle", self)
-        self._chev_anim.setDuration(200)
-        self._chev_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._chev_anim.setDuration(motion.ms(motion.MOVE))
+        self._chev_anim.setEasingCurve(motion.CURVE)
 
         self._hover_anim = QPropertyAnimation(self, b"hoverProgress", self)
-        self._hover_anim.setDuration(140)
-        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.setDuration(motion.ms(motion.INSTANT))
+        self._hover_anim.setEasingCurve(motion.CURVE)
 
         self.setFixedHeight(26 if borderless else 28)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -719,6 +757,9 @@ class AppleDropdownButton(QPushButton):
             if data == target:
                 return i
         return -1
+
+    def count(self) -> int:
+        return len(self._items)
 
     def set_current_index(self, idx: int, emit_signal: bool = False) -> None:
         if 0 <= idx < len(self._items):
@@ -862,14 +903,99 @@ class AppleDropdownButton(QPushButton):
         painter.end()
 
 
+class DotsButton(QPushButton):
+    """iOS 风格的"更多"按钮：三个点。
+
+    用文本 "⋯" 在不同字体下会渲染成一条横线，所以这里直接画点，
+    顺便带上 hover 底色和按下反馈。
+    """
+
+    def __init__(self, palette: ThemePalette, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._palette = palette
+        self._hover = 0.0
+        self._pressed = False
+        self.setFixedSize(26, 24)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFlat(True)
+        self.setStyleSheet("background: transparent; border: none;")
+
+        self._anim = QPropertyAnimation(self, b"hoverProgress", self)
+        self._anim.setDuration(motion.ms(motion.INSTANT))
+        self._anim.setEasingCurve(motion.CURVE)
+
+    def _get_hover(self) -> float:
+        return self._hover
+
+    def _set_hover(self, value: float) -> None:
+        self._hover = value
+        self.update()
+
+    hoverProgress = pyqtProperty(float, fget=_get_hover, fset=_set_hover)
+
+    def set_palette(self, palette: ThemePalette) -> None:
+        self._palette = palette
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._anim.stop()
+        self._anim.setStartValue(self._hover)
+        self._anim.setEndValue(1.0)
+        self._anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._pressed = False
+        self._anim.stop()
+        self._anim.setStartValue(self._hover)
+        self._anim.setEndValue(0.0)
+        self._anim.start()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._pressed:
+            self._pressed = False
+            self.update()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p = self._palette
+        rect = QRectF(0, 0, self.width(), self.height())
+
+        if self._hover > 0.01 or self._pressed:
+            tone = 58 if self._pressed else 34
+            alpha = int(tone * max(self._hover, 0.4))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(118, 118, 128, alpha))
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 7.0, 7.0)
+
+        color = QColor(p.text_primary if self._hover > 0.5 or self._pressed else p.text_secondary)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        cy = rect.center().y()
+        cx = rect.center().x()
+        for dx in (-4.5, 0.0, 4.5):
+            painter.drawEllipse(QPointF(cx + dx, cy), 1.45, 1.45)
+        painter.end()
+
+
 class AppleCheckButton(QPushButton):
-    """Apple Reminders circular checkbox with spring bounce animation & crisp vector checkmark."""
+    """Apple Reminders circular checkbox with crisp vector checkmark and press feedback."""
 
     def __init__(self, checked: bool = False, priority: int = 0, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._checked = checked
         self._priority = priority
         self._hovered = False
+        self._pressed = False
         self._palette = get_palette("light")
         self._check_progress = 1.0 if checked else 0.0
 
@@ -877,8 +1003,8 @@ class AppleCheckButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._anim = QPropertyAnimation(self, b"checkProgress", self)
-        self._anim.setDuration(220)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutBack)
+        self._anim.setDuration(motion.ms(motion.MOVE))
+        self._anim.setEasingCurve(motion.CURVE)
 
     def _get_progress(self) -> float:
         return self._check_progress
@@ -910,22 +1036,41 @@ class AppleCheckButton(QPushButton):
 
     def leaveEvent(self, event) -> None:
         self._hovered = False
+        self._pressed = False
         self.update()
         super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._pressed:
+            self._pressed = False
+            self.update()
+        super().mouseReleaseEvent(event)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         rect = QRectF(2.0, 2.0, 18.0, 18.0)
-        t = max(0.0, min(1.15, self._check_progress))
+        t = max(0.0, min(1.0, self._check_progress))
+
+        # 按下反馈：整个人缩到 0.92，松手回弹。幅度小，但手感差别很大。
+        if self._pressed:
+            center = rect.center()
+            painter.translate(center)
+            painter.scale(0.92, 0.92)
+            painter.translate(-center)
 
         if t > 0.05:
-            scale = min(1.0, t)
-            r = 9.0 * scale
+            r = 9.0 * t
             center = rect.center()
             fill = QColor(self._palette.accent)
-            fill.setAlpha(int(255 * min(1.0, t)))
+            fill.setAlpha(int(255 * t))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(fill)
             painter.drawEllipse(center, r, r)
@@ -967,88 +1112,49 @@ class AppleCheckButton(QPushButton):
         painter.end()
 
 
-class _SlideTransitionOverlay(QWidget):
-    """Lightweight GPU-friendly pixmap overlay for silky tab slide + crossfade transitions."""
-
-    def __init__(self, parent: QWidget):
-        super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._old_pix = QPixmap()
-        self._new_pix = QPixmap()
-        self._direction = 1
-        self._progress = 0.0
-        self.hide()
-
-        self._anim = QPropertyAnimation(self, b"progress", self)
-        self._anim.setDuration(220)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim.finished.connect(self._release_snapshots)
-
-    def _release_snapshots(self):
-        self.hide()
-        self._old_pix = QPixmap()
-        self._new_pix = QPixmap()
-
-    def _get_progress(self) -> float:
-        return self._progress
-
-    def _set_progress(self, val: float) -> None:
-        self._progress = val
-        self.update()
-
-    progress = pyqtProperty(float, fget=_get_progress, fset=_set_progress)
-
-    def start(self, old_pix: QPixmap, new_pix: QPixmap, direction: int) -> None:
-        self._old_pix = old_pix
-        self._new_pix = new_pix
-        self._direction = direction
-        self._progress = 0.0
-        self.setGeometry(self.parentWidget().rect())
-        self.raise_()
-        self.show()
-        self._anim.stop()
-        self._anim.setStartValue(0.0)
-        self._anim.setEndValue(1.0)
-        self._anim.start()
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        t = self._progress
-        shift = 26.0 * self._direction
-
-        if not self._old_pix.isNull():
-            painter.setOpacity(max(0.0, 1.0 - t * 1.15))
-            painter.drawPixmap(QPointF(-shift * t, 0.0), self._old_pix)
-
-        if not self._new_pix.isNull():
-            painter.setOpacity(min(1.0, t))
-            painter.drawPixmap(QPointF(shift * (1.0 - t), 0.0), self._new_pix)
-        painter.end()
-
-
 class AnimatedStackedWidget(QStackedWidget):
-    """QStackedWidget with silky horizontal slide + crossfade page transitions."""
+    """QStackedWidget with a light crossfade between pages.
+
+    旧实现给切页前后各抓一张整页 pixmap 做推拉，代价随页面复杂度上升，
+    首次进入 50 行的归档页会明显卡一下。现在只对新页做一次透明度过渡：
+    切页成本与页面有多少控件无关，也符合 iOS 的"瞬切 + 轻微淡入"。
+    """
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self._overlay = _SlideTransitionOverlay(self)
+        self._fade_anim: Optional[QPropertyAnimation] = None
+        self._fade_page: Optional[QWidget] = None
+
+    def _release_fade(self) -> None:
+        anim, page = self._fade_anim, self._fade_page
+        self._fade_anim = self._fade_page = None
+        if anim is not None:
+            anim.stop()
+            anim.deleteLater()
+        if page is not None:
+            # 接管关系由 Qt 管理：置空即销毁，界面回到无特效的常态绘制。
+            page.setGraphicsEffect(None)
 
     def set_current_index_animated(self, idx: int, animate: bool = True) -> None:
-        cur = self.currentIndex()
-        if idx == cur or not (0 <= idx < self.count()):
+        if idx == self.currentIndex() or not (0 <= idx < self.count()):
             return
-        if not animate or not self.isVisible() or self.width() < 20:
-            self.setCurrentIndex(idx)
+        self.setCurrentIndex(idx)
+        page = self.widget(idx)
+        if not animate or page is None or not self.isVisible() or not motion.motion_enabled():
             return
 
-        old_w = self.widget(cur)
-        new_w = self.widget(idx)
-        old_pix = old_w.grab() if old_w else QPixmap()
-        self.setCurrentIndex(idx)
-        new_w.resize(self.size())
-        new_pix = new_w.grab() if new_w else QPixmap()
-        direction = 1 if idx > cur else -1
-        self._overlay.start(old_pix, new_pix, direction)
+        self._release_fade()
+        effect = QGraphicsOpacityEffect(page)
+        effect.setOpacity(0.0)
+        page.setGraphicsEffect(effect)
+        anim = QPropertyAnimation(effect, b"opacity", self)
+        anim.setDuration(motion.ms(motion.STANDARD))
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(motion.CURVE)
+        anim.finished.connect(self._release_fade)
+        self._fade_anim, self._fade_page = anim, page
+        anim.start()
 
 
 class DesktopLayerMirror(QWidget):
@@ -1113,17 +1219,22 @@ class FramelessGlassWindow(QWidget):
     def set_drag_locked(self, locked: bool) -> None:
         self._drag_locked = locked
 
-    def fade_show(self, duration: int = 175) -> None:
+    def fade_show(self, duration: int = motion.STANDARD) -> None:
         """Show window with a crisp macOS-like opacity fade-in."""
         if self._fade_anim:
             self._fade_anim.stop()
+        span = motion.ms(duration)
+        if not span:
+            self.setWindowOpacity(1.0)
+            self.show()
+            return
         self.setWindowOpacity(0.0)
         self.show()
-        anim = QPropertyAnimation(self, b"windowOpacity")
-        anim.setDuration(duration)
+        anim = QPropertyAnimation(self, b"windowOpacity", self)
+        anim.setDuration(span)
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setEasingCurve(motion.CURVE)
         self._fade_anim = anim
         anim.start()
 

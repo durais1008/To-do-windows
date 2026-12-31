@@ -7,7 +7,6 @@ from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import (
-    QEasingCurve,
     QPointF,
     QPropertyAnimation,
     QRectF,
@@ -19,6 +18,7 @@ from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QToolTip, QVBoxLayout, QWidget
 
 from ..theme import ThemePalette, get_palette
+from ..ui import motion
 
 WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"]
 
@@ -35,8 +35,8 @@ class _NavCircleButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._anim = QPropertyAnimation(self, b"hoverVal", self)
-        self._anim.setDuration(140)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setDuration(motion.ms(motion.INSTANT))
+        self._anim.setEasingCurve(motion.CURVE)
 
     def _get_h(self) -> float:
         return self._hover
@@ -110,8 +110,8 @@ class _CalendarGrid(QWidget):
         self.setFixedHeight(self._hdr_h + self._row_h * 5)
 
         self._slide_anim = QPropertyAnimation(self, b"slideOffset", self)
-        self._slide_anim.setDuration(210)
-        self._slide_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._slide_anim.setDuration(motion.ms(motion.MOVE))
+        self._slide_anim.setEasingCurve(motion.CURVE)
 
         self._rebuild_cells()
 

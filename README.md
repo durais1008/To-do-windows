@@ -66,11 +66,28 @@ Windows 10 x64（19044），Python 3.12.12、PyQt6 6.12.2。87 项测试，85 �
 
 本次样本比 1.1.0 稍高。短时静置 5.5 秒未查询数据库。仅为内存库、离屏内部计时，不含 EXE 冷启动和真实桌面显示，无长期 CPU 结论。未验收真实双屏混合 DPI、Win11、热键与焦点、休眠、72 小时常驻。此前版本实机结果不代表本版。
 
+## 本地一键打体验包
+
+1. 在项目根目录双击 `一键打体验包.bat`，等窗口显示「打包成功」。`启动待办浮窗.bat` 只用来启动，不是打包入口。
+2. 打开 `dist/preview/` 下最新的带时间目录。自己试用就双击其中的 `桌面待办浮窗.exe`；发给别人就发同目录的 ZIP（内含 EXE、中文使用说明和校验文件）。如旧版仍在运行，请先从托盘退出旧版，再打开体验版。
+3. 如果没有显示成功，先看窗口里的报错；测试或构建不通过时不会输出新包，也不会删除旧包。
+
+体验包用当前磁盘上的源码（含未提交改动），自动执行离屏回归和 EXE 自检。不修改版本号，不覆盖 `dist/v版本号/` 里的正式包，不复制 `data`，也不提交或上传 GitHub。
+
+当前工作区可直接使用已准备的打包环境；换电脑或重新克隆时，先安装 Python 3.12 或 3.13，在项目根目录的 PowerShell 中准备一次环境，再双击 BAT：
+
+```powershell
+py -3.12 -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt pyinstaller
+```
+
+如果已装的是 3.13，把首行的 `-3.12` 改成 `-3.13`。之后重复打包无需重新装依赖。终端或脚本可用 `cmd /c 一键打体验包.bat --no-pause` 跳过结束时的按键等待。
+
 ## 给维护者
 
 - 操作约束和禁区见 `AGENTS.md`，按故障、根因和回归场景整理的记录见 `CHANGELOG.md`。
 - `main.py` 负责启动和隔离自检，`src/main_window.py` 协调窗口。`src/window_geometry.py` 负责坐标，`src/win32_layer.py` 负责系统接口，`src/preferences.py` 处理设置补丁和失败回退，`src/diagnostics.py` 管理脱敏日志。
-- `src/task_service.py` 是任务写入入口，`src/database.py` 管事务、事件、UID 与修订；`src/drafts.py` 和 `src/widgets/editing.py` 管普通任务编辑，`src/widgets/note_session.py` 管复盘草稿。
+- `src/task_service.py` 是任务写入入口，`src/database.py` 管事务、事件、UID 与修订。分层：`src/ui/` 设计令牌与动效，`src/widgets/` 只画界面并发出意图信号，`src/controllers/` 放流程与查询（`task_board.py` 主列表命令、`task_editing.py` 普通任务编辑与 `DraftBook`、`note_session.py` 复盘草稿、`review_controller.py` 复盘查询与行绑定、`export_session.py` 导出互斥与取消、`maintenance.py` 回收站/备份/恢复）。
 - `src/storage_maintenance.py` 负责升级和还原，`src/backup_jobs.py` 管后台快照；`src/review.py` 统一复盘筛选和输出，`src/review_export.py` 管文件暂存、取消与发布。
 - 在已安装 PyQt6 和 PyInstaller 的隔离 Python 3.12/3.13 环境中，运行 `python -I -B build_exe.py`。脚本会在打包前执行离屏回归、打包后执行 `--offline-self-test`，并校验独立目录中的 EXE。版本取自 `src/__init__.py`，若该版本已存在会停止，不自动覆盖。基准使用 `python -I -B tests/benchmark.py`。实机验证不属默认构建流程。
 

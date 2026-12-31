@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -151,7 +152,12 @@ def build_exe() -> Path:
         cmd.append(str(ROOT / 'main.py'))
         subprocess.run(cmd, cwd=str(ROOT), check=True, env=env)
         binary = stage / f'{EXE_NAME}.exe'
-        subprocess.run([str(binary), '--offline-self-test'], cwd=work, check=True, env=env, timeout=90)
+        # Windows 可能在试运行退出后短暂占用 EXE。运行等字节副本，正式文件不执行。
+        with tempfile.TemporaryDirectory(dir=temp_dir or destination.parent, ignore_cleanup_errors=True) as check_dir:
+            check_binary = Path(check_dir) / binary.name
+            shutil.copyfile(binary, check_binary)
+            subprocess.run([str(check_binary), '--offline-self-test'], cwd=check_dir,
+                           check=True, env=env, timeout=90)
         with binary.open('rb') as src:
             digest = hashlib.file_digest(src, 'sha256').hexdigest()
         (stage / 'SHA256.txt').write_text(f'{digest}  {binary.name}\n', encoding='utf-8')

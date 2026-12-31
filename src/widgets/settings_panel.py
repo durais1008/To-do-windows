@@ -24,7 +24,8 @@ from PyQt6.QtWidgets import (
 )
 
 from ..models import AppSettings
-from ..theme import ThemePalette, build_stylesheet, get_palette
+from ..theme import ThemePalette, build_stylesheet, display_font, get_palette
+from ..ui.tokens import RADIUS, SPACE, TYPO, px
 from .custom_controls import (
     AppleDropdownButton,
     AppleSegmentedControl,
@@ -78,12 +79,16 @@ class SettingsContentWidget(QWidget):
 
     def _make_row(self, title: str, subtitle: str, right_widget: QWidget) -> QHBoxLayout:
         row = QHBoxLayout()
-        row.setSpacing(10)
+        row.setSpacing(SPACE.md)
+        # iOS 设置行靠"上下留白 + 内嵌分割线"分隔，不用给每行画卡片。
+        row.setContentsMargins(0, SPACE.xs, 0, SPACE.xs)
         left = QVBoxLayout()
         left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(1)
         t_lbl = QLabel(title)
-        t_lbl.setStyleSheet("font-size: 12.5px; font-weight: 600; background: transparent;")
+        t_lbl.setStyleSheet(
+            f"font-size: {px(TYPO.headline)}; font-weight: 600; background: transparent;"
+        )
         left.addWidget(t_lbl)
         if subtitle:
             s_lbl = QLabel(subtitle)
@@ -124,7 +129,7 @@ class SettingsContentWidget(QWidget):
         )
 
         layer_lbl = QLabel("非置顶时的桌面图标层级")
-        layer_lbl.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
+        layer_lbl.setStyleSheet(f"font-size: {px(TYPO.headline)}; font-weight: 600; background: transparent;")
         card_layer.addWidget(layer_lbl)
 
         self.layer_seg = AppleSegmentedControl(["浮于图标上方", "浮于图标下方"])
@@ -153,7 +158,7 @@ class SettingsContentWidget(QWidget):
         # Opacity slider
         op_header = QHBoxLayout()
         op_title = QLabel("背景透明度")
-        op_title.setStyleSheet("font-size: 12.5px; font-weight: 600; background: transparent;")
+        op_title.setStyleSheet(f"font-size: {px(TYPO.headline)}; font-weight: 600; background: transparent;")
         self.opacity_val_lbl = QLabel("88%")
         self.opacity_val_lbl.setObjectName("ValuePill")
         op_header.addWidget(op_title)
@@ -169,7 +174,7 @@ class SettingsContentWidget(QWidget):
         # Corner radius slider
         rad_header = QHBoxLayout()
         rad_title = QLabel("圆角弧度")
-        rad_title.setStyleSheet("font-size: 12.5px; font-weight: 600; background: transparent;")
+        rad_title.setStyleSheet(f"font-size: {px(TYPO.headline)}; font-weight: 600; background: transparent;")
         self.radius_val_lbl = QLabel("20 px")
         self.radius_val_lbl.setObjectName("ValuePill")
         rad_header.addWidget(rad_title)
@@ -280,7 +285,7 @@ class SettingsContentWidget(QWidget):
         open_dir_btn.setObjectName("SoftBtn")
         open_dir_btn.clicked.connect(self._open_data_dir)
         arch_btn = QPushButton("归档全部已完成")
-        arch_btn.setObjectName("AccentPillBtn")
+        arch_btn.setObjectName("SoftBtn")
         arch_btn.clicked.connect(self.archive_now_requested.emit)
         db_row.addWidget(open_dir_btn, 1)
         db_row.addWidget(arch_btn, 1)
@@ -312,15 +317,15 @@ class SettingsContentWidget(QWidget):
 
         for lbl in self.findChildren(QLabel, "SectionHeader"):
             lbl.setStyleSheet(
-                f"color: {palette.text_secondary}; font-size: 11px; font-weight: 700; "
+                f"color: {palette.text_secondary}; font-size: {px(TYPO.caption)}; font-weight: 600; "
                 "padding-left: 4px; background: transparent;"
             )
         for lbl in self.findChildren(QLabel, "SubHint"):
-            lbl.setStyleSheet(f"color: {palette.text_tertiary}; font-size: 11px; background: transparent;")
+            lbl.setStyleSheet(f"color: {palette.text_tertiary}; font-size: {px(TYPO.caption)}; background: transparent;")
         for lbl in self.findChildren(QLabel, "ValuePill"):
             lbl.setStyleSheet(
                 f"color: {palette.accent}; background: {palette.accent_soft}; "
-                "border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 700;"
+                f"border-radius: {px(RADIUS.badge)}; padding: 1px 7px; font-size: {px(TYPO.caption)}; font-weight: 700;"
             )
         self._refresh_layer_hint()
 
@@ -360,7 +365,7 @@ class SettingsContentWidget(QWidget):
             color = p.green
         self.layer_status_hint.setText(txt)
         self.layer_status_hint.setStyleSheet(
-            f"color: {color}; font-size: 11px; font-weight: 500; background: transparent;"
+            f"color: {color}; font-size: {px(TYPO.caption)}; font-weight: 500; background: transparent;"
         )
 
     def _emit_change(self) -> None:
@@ -458,7 +463,8 @@ class SettingsWindow(FramelessGlassWindow):
 
         header = QHBoxLayout()
         title = QLabel("偏好设置")
-        title.setStyleSheet("font-size: 15px; font-weight: 700; background: transparent;")
+        title.setFont(display_font(TYPO.title, 700, -0.3))
+        title.setStyleSheet("background: transparent;")
         self.close_btn = WindowsCaptionButton("close", self)
         self.close_btn.setToolTip("关闭设置")
         self.close_btn.clicked.connect(self.hide)

@@ -9,23 +9,33 @@ from pathlib import Path
 from PyQt6.QtCore import QAbstractNativeEventFilter, QEasingCurve, QPropertyAnimation, QRect, QRectF, Qt, QTimer
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QLayout, QLineEdit, QMenu,
-                            QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget)
+                            QPushButton, QScrollArea, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 from .database import TodoDatabase
 from .backup_jobs import BackupJobs
 from .diagnostics import report
 from .window_geometry import fit_window, mirror_rect
 from .preferences import Preferences
-from .widgets.editing import TaskEditing
+from .controllers.maintenance import MaintenanceController
+from .controllers.note_session import NoteSession
+from .controllers.review_controller import ReviewController
+from .controllers.task_board import TaskBoard
+from .controllers.task_editing import TaskEditing
 from .models import CATEGORIES, PRIORITY_LABELS, AppSettings
 from .task_service import TaskService
-from .theme import build_stylesheet, get_palette
+from .theme import build_stylesheet, display_font, get_palette
+from .ui import motion
+from .ui.tokens import METRIC, RADIUS, SPACE, TYPO, px
 from .widgets.custom_controls import (AnimatedStackedWidget, AppleDropdownButton, AppleSegmentedControl,
-                                     DesktopLayerMirror, FramelessGlassWindow, WindowsWindowControls)
-from .widgets.review_panel import NoteSession, ReviewContentWidget, ReviewWindow
+                                     DesktopLayerMirror, DotsButton, FramelessGlassWindow,
+                                     WindowsWindowControls)
+from .widgets.input_shell import InputShell
+from .widgets.review_panel import ReviewContentWidget, ReviewWindow
 from .widgets.settings_panel import SettingsContentWidget, SettingsWindow
+from .widgets.todo_list import TodoListSurface
 from .widgets.todo_row import PRIORITY_DOTS, EditTodoDialog, TodoRowWidget
-from .widgets.maintenance import manage_data
+from .widgets import sheets
+from .widgets.glass_menu import glass_menu
 from .win32_layer import (IS_WINDOWS, WM_HOTKEY, DesktopLayerController, detach_lwa_child,
                           register_global_hotkey, set_acrylic_backdrop, set_launch_at_startup, unregister_global_hotkey)
 
@@ -80,15 +90,16 @@ class FloatingTodoWindow(FramelessGlassWindow):
         self.inline_review = self.inline_settings = self.settings_win = self.review_win = None
         self._rows = {}
         self._last_auto_check = None
-        self._undo_id = None
         self._today = datetime.now().date()
-        self.service = TaskService(db)
-        self.notes = NoteSession(db)
         self.setWindowTitle('桌面待办 · Apple Glass Todo')
         self.setWindowIcon(create_app_icon())
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
         self.setMinimumSize(300, 380)
         self._drag_header_height = 48
+        self.service = TaskService(db)
+        self.board = TaskBoard(db, self.service)
+        self.notes = NoteSession(db)
+        self.maintenance = MaintenanceController(self)
         self._watchdog_timer = self._timer(self._on_periodic_check, repeat=True)
         self._mirror_timer = self._timer(self._update_mirror)
         self._day_timer = self._timer(self._check_date)
@@ -101,6 +112,7 @@ class FloatingTodoWindow(FramelessGlassWindow):
         self._build_ui()
         self._build_tray()
         self.editing = TaskEditing(self)
+        self.review_controller = ReviewController(db, self.service, self.notes)
         self.preferences = Preferences(db, self.settings)
         self.backups = BackupJobs(db.db_path, self)
         self.backups.finished.connect(self._backup_finished)
@@ -127,35 +139,35 @@ class FloatingTodoWindow(FramelessGlassWindow):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 11)
-        root.setSpacing(9)
+        root.setContentsMargins(SPACE.lg, SPACE.md, SPACE.lg, SPACE.sm)
+        root.setSpacing(SPACE.md)
+
+        # 顶栏：只放"我在哪"和一个入口。层级、置顶这些状态收进更多菜单，
+        # 不再在顶栏和底栏各出现一次。
         bar = QHBoxLayout()
-        bar.setSpacing(5)
-        self.title_lbl = QLabel('待办清单')
-        self.title_lbl.setStyleSheet('font-size:14px;font-weight:700;')
+        bar.setSpacing(SPACE.xs)
+        self.title_lbl = QLabel('待办')
+        self.title_lbl.setFont(display_font(TYPO.large_title, 700, -0.5))
         self.date_lbl = QLabel(self._today_label())
         self.date_lbl.setObjectName('HeaderDate')
         bar.addWidget(self.title_lbl)
-        bar.addWidget(self.date_lbl)
+        bar.addWidget(self.date_lbl, 0, Qt.AlignmentFlag.AlignBottom)
         bar.addStretch()
-        self.pin_btn = self._button('置顶', self._toggle_topmost_quick)
-        bar.addWidget(self.pin_btn)
-        self.layer_drop = AppleDropdownButton(self, fixed_prefix='层级', borderless=True, align_right=True)
-        self.layer_drop.add_item('窗口置顶（浮于所有应用上方）', 'topmost', dot_color='#007AFF')
-        self.layer_drop.add_item('非置顶 · 浮于桌面图标上方', 'above_icons', dot_color='#34C759')
-        self.layer_drop.add_item('非置顶 · 浮于桌面图标下方', 'below_icons', dot_color='#FF9500')
-        self.layer_drop.current_changed.connect(lambda i: self._set_layer_preset(i == 0, 'below_icons' if i == 2 else 'above_icons'))
-        bar.addWidget(self.layer_drop)
+        self.more_btn = DotsButton(self._palette, self)
+        self.more_btn.setToolTip('更多：层级、透明度、复盘与设置')
+        self.more_btn.clicked.connect(self._show_more_menu)
+        bar.addWidget(self.more_btn)
         self.win_controls = WindowsWindowControls(show_collapse=True, parent=self)
         self.win_controls.minimize_clicked.connect(self._hide_to_tray)
         self.win_controls.collapse_clicked.connect(self._toggle_collapse)
         self.win_controls.close_clicked.connect(self._quit_app)
         bar.addWidget(self.win_controls)
         root.addLayout(bar)
+
         self.body_widget = QWidget()
         body = QVBoxLayout(self.body_widget)
         body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(9)
+        body.setSpacing(SPACE.md)
         self.tab_seg = AppleSegmentedControl(['待办', '归档复盘', '设置'])
         self.tab_seg.current_changed.connect(self._on_tab_changed)
         body.addWidget(self.tab_seg)
@@ -164,21 +176,36 @@ class FloatingTodoWindow(FramelessGlassWindow):
         self.pages.addWidget(QWidget())
         self.pages.addWidget(QWidget())
         body.addWidget(self.pages, 1)
+
         footer = QHBoxLayout()
-        self.status_badge = self._button('', self.layer_drop._toggle_popup, 'FooterBadge')
+        footer.setSpacing(SPACE.xs)
+        # 底栏只放"状态"：层级状态与当前透明度。不常用的快捷按钮（透明度加减、
+        # 复盘）已在设置与顶部分段里有正式入口，这里不再重复占用位置。
+        self.status_badge = QLabel('')
+        self.status_badge.setObjectName('FooterBadge')
         footer.addWidget(self.status_badge)
         footer.addStretch()
         self.op_label = QLabel()
         self.op_label.setObjectName('FooterHint')
-        self.op_minus_btn = self._button('−', lambda: self._nudge_opacity(-0.08))
-        self.op_plus_btn = self._button('+', lambda: self._nudge_opacity(0.08))
-        self.quick_review_btn = self._button('复盘 ↗', self.open_review_window)
-        for btn in (self.op_minus_btn, self.op_plus_btn):
-            btn.setFixedSize(22, 22)
-        for w in (self.op_minus_btn, self.op_label, self.op_plus_btn, self.quick_review_btn):
-            footer.addWidget(w)
+        self.op_label.setToolTip('当前背景透明度，可在设置中调整')
+        footer.addWidget(self.op_label)
         body.addLayout(footer)
         root.addWidget(self.body_widget, 1)
+
+    def _show_more_menu(self):
+        menu = glass_menu(QMenu(self), self._palette)
+        menu.addAction('窗口置顶' if not self.settings.always_on_top else '取消窗口置顶',
+                       self._toggle_topmost_quick)
+        menu.addSeparator()
+        layer_menu = menu.addMenu('桌面层级')
+        for idx, action in enumerate(self._modes):
+            layer_menu.addAction(action)
+        menu.addSeparator()
+        menu.addAction('打开归档与复盘…', self.open_review_window)
+        menu.addAction('打开偏好设置…', self.open_settings_window)
+        menu.addAction('回收站', lambda: self._maintenance('trash'))
+        menu.exec(self.more_btn.mapToGlobal(self.more_btn.rect().bottomLeft()))
+        menu.deleteLater()
 
     @staticmethod
     def _button(text, slot, style='IconBtn'):
@@ -191,43 +218,46 @@ class FloatingTodoWindow(FramelessGlassWindow):
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
-        inputs = QHBoxLayout()
-        self.todo_input = QLineEdit()
-        self.todo_input.setPlaceholderText('输入待办事项，按 Enter 自动记录时间…')
-        self.todo_input.returnPressed.connect(self._on_add_todo)
-        self.add_btn = self._button('＋', self._on_add_todo, 'PrimaryBtn')
-        self.add_btn.setFixedSize(36, 36)
-        inputs.addWidget(self.todo_input, 1)
-        inputs.addWidget(self.add_btn)
-        lay.addLayout(inputs)
+        lay.setSpacing(SPACE.sm)
+
+        self.input_shell = InputShell(self._palette, '输入待办，按 Enter 记录…', parent=page)
+        self.todo_input = self.input_shell.field
+        self.add_btn = self.input_shell.send_btn
+        self.input_shell.submitted.connect(self._on_add_todo)
+        lay.addWidget(self.input_shell)
+
+        # 分类 / 优先级是"常用但不是每次都要改"的选项，用 chip 常驻显示当前值，
+        # 选完就留在原地——不需要先点开一层才知道现在选的是什么。
         meta = QHBoxLayout()
+        meta.setSpacing(SPACE.xs)
         self.new_cat_drop = AppleDropdownButton(self)
         self.new_prio_drop = AppleDropdownButton(self)
         for category in CATEGORIES:
             self.new_cat_drop.add_item(category, category)
         for k, label in PRIORITY_LABELS.items():
             self.new_prio_drop.add_item(label, k, dot_color=PRIORITY_DOTS[k])
-        self.archive_done_btn = self._button('归档已完成', self._archive_all_completed, 'AccentPillBtn')
+        self.archive_done_btn = self._button('归档已完成', self._archive_all_completed, 'SoftBtn')
         meta.addWidget(self.new_cat_drop)
         meta.addWidget(self.new_prio_drop)
         meta.addStretch()
         meta.addWidget(self.archive_done_btn)
         lay.addLayout(meta)
-        self.undo_btn = self._button('已移至回收站 · 撤销删除', self._undo_delete, 'AccentPillBtn')
+
+        self.undo_btn = self._button('已移至回收站 · 撤销', self._undo_delete, 'AccentPillBtn')
         self.undo_btn.hide()
         lay.addWidget(self.undo_btn)
+
         self.todo_scroll = QScrollArea()
         self.todo_scroll.setWidgetResizable(True)
         self.todo_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.todo_list_container = QWidget()
-        self.todo_list_container.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
-        self.todo_list_layout = QVBoxLayout(self.todo_list_container)
-        self.todo_list_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-        self.todo_list_layout.setContentsMargins(0, 2, 6, 6)
-        self.todo_list_layout.setSpacing(6)
+        self.todo_list_container = TodoListSurface(self._palette)
+        self.todo_list_layout = self.todo_list_container.rows_layout()
         self.todo_scroll.setWidget(self.todo_list_container)
         self.divider = QLabel()
+        self.divider.setStyleSheet(
+            f"color: {self._palette.text_tertiary}; font-size: {px(TYPO.caption)}; "
+            f"padding: {SPACE.md}px {SPACE.xs}px {SPACE.xs}px {SPACE.xs}px; background: transparent;"
+        )
         self.empty_label = QLabel('此刻清净无事\n\n在上方输入待办，按 Enter 保存')
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.todo_list_layout.addWidget(self.divider)
@@ -257,6 +287,7 @@ class FloatingTodoWindow(FramelessGlassWindow):
         menu.addAction('回收站', lambda: self._maintenance('trash'))
         menu.addSeparator()
         menu.addAction('退出程序', self._quit_app)
+        glass_menu(menu, self._palette)
         self.tray.setContextMenu(menu)
         if QApplication.platformName() == 'windows':
             self.tray.show()
@@ -277,8 +308,7 @@ class FloatingTodoWindow(FramelessGlassWindow):
     def _on_tab_changed(self, idx):
         if idx == 1:
             if self.inline_review is None:
-                self.inline_review = ReviewContentWidget(self.db, self._palette, compact=True, parent=self,
-                                                         service=self.service, notes=self.notes)
+                self.inline_review = ReviewContentWidget(self.review_controller, self._palette, compact=True, parent=self)
                 self.inline_review.popout_requested.connect(self.open_review_window)
                 self.inline_review.edit_todo_requested.connect(self._open_edit_dialog)
                 self._install_page(1, self.inline_review)
@@ -295,8 +325,7 @@ class FloatingTodoWindow(FramelessGlassWindow):
 
     def open_review_window(self):
         if self.review_win is None:
-            self.review_win = ReviewWindow(self.db, self._palette, self.settings.corner_radius,
-                                           service=self.service, notes=self.notes)
+            self.review_win = ReviewWindow(self.review_controller, self._palette, self.settings.corner_radius)
             self.review_win.content.edit_todo_requested.connect(self._open_edit_dialog)
         self.review_win.content.refresh()
         self._show_window(self.review_win)
@@ -319,30 +348,36 @@ class FloatingTodoWindow(FramelessGlassWindow):
                 win.setProperty('positioned', True)
                 rect = fit_window(win, rect, anchor=anchor)
             win.setGeometry(fit_window(win, rect))
-            win.fade_show(duration=165)
+            win.fade_show(duration=motion.STANDARD)
         win.raise_()
         win.activateWindow()
 
     def _maintenance(self, operation):
-        manage_data(self, operation)
+        self.maintenance.run(operation)
+
+    def _stop_background_timers(self):
+        """恢复备份前停下所有周期任务，避免用到已被替换的数据库。"""
+        for timer in (self._day_timer, self._screen_timer, self._watchdog_timer, self._mirror_timer,
+                      self._save_timer, self._backup_timer, self._review_timer):
+            timer.stop()
 
     def _show_error(self, text):
-        QMessageBox.warning(QApplication.activeWindow() or self, '桌面待办', text)
+        sheets.alert(QApplication.activeWindow() or self, '桌面待办', text, palette=self._palette)
 
     # 增量维护主列表：只替换变更行，不重新创建无关控件。
     def _insert_row(self, item):
-        if item is None or item.is_archived or (item.is_completed and not self.settings.show_completed_in_main):
+        if not self.board.visible_on_main(item, self.settings.show_completed_in_main):
             return
         row = TodoRowWidget(item, self._palette, parent=self.todo_list_container)
         self.service.bind_row(row)
-        row.toggle_requested.connect(self.service.toggle)
+        row.toggle_requested.connect(self.board.toggle)
         row.inline_renamed.connect(self._on_inline_rename)
         row.edit_requested.connect(self._open_edit_dialog)
-        row.archive_requested.connect(self.service.archive)
-        row.restore_requested.connect(self.service.restore)
-        row.delete_requested.connect(self.service.delete)
-        row.priority_changed.connect(lambda key, v: self.service.update(key, priority=v))
-        row.category_changed.connect(lambda key, v: self.service.update(key, category=v))
+        row.archive_requested.connect(self.board.archive)
+        row.restore_requested.connect(self.board.restore)
+        row.delete_requested.connect(self.board.delete)
+        row.priority_changed.connect(lambda key, v: self.board.update(key, priority=v))
+        row.category_changed.connect(lambda key, v: self.board.update(key, category=v))
         layout = self.todo_list_layout
         pivot = layout.indexOf(self.divider)
         left, right = (pivot + 1, layout.count() - 2) if item.is_completed else (0, pivot)
@@ -356,6 +391,8 @@ class FloatingTodoWindow(FramelessGlassWindow):
                 right = mid
         layout.insertWidget(left, row)
         self._rows[item.id] = row
+        # 分隔线只出现在同组相邻行之间，插入后重排一次。
+        self.todo_list_container.refresh_chrome()
 
     def _remove_row(self, task_id):
         old = self._rows.pop(task_id, None)
@@ -363,9 +400,10 @@ class FloatingTodoWindow(FramelessGlassWindow):
             self.todo_list_layout.removeWidget(old)
             old.hide()
             old.deleteLater()
+            self.todo_list_container.refresh_chrome()
 
     def _update_counts(self):
-        c = self.db.get_counts()
+        c = self.board.counts()
         self.tab_seg.set_labels([f"待办 ({c['active']})", f"归档复盘 ({c['archived']})", '设置'])
         self.archive_done_btn.setText(f"归档已完成 ({c['completed']})")
         self.archive_done_btn.setVisible(c['completed'] > 0)
@@ -376,24 +414,31 @@ class FloatingTodoWindow(FramelessGlassWindow):
     def refresh_all(self):
         for key in list(self._rows):
             self._remove_row(key)
-        for item in self.db.list_todos(statuses=['active', 'completed']):
+        for item in self.board.items():
             self._insert_row(item)
         self._update_counts()
         self._refresh_visible_reviews()
         self._queue_mirror()
 
     def _task_changed(self, action, key):
+        was_undo = self.board.undo_id is not None
+        self.board.note_change(action, key)
         if action == 'delete':
-            self._undo_id = key
             self.undo_btn.show()
-        elif action == 'undelete' and self._undo_id == key:
+        elif action == 'undelete' and was_undo and self.board.undo_id is None:
             self.undo_btn.hide()
-            self._undo_id = None
         if key:
             self._remove_row(key)
-            self._insert_row(self.db.get_todo(key))
+            self._insert_row(self.board.item(key))
+            # 新增和完成都会让这一行换位置，闪一下说明"它去哪了"。
+            if action in ('add', 'toggle'):
+                row = self._rows.get(key)
+                if row is not None:
+                    row.flash_change()
+                    if action == 'add':
+                        self._scroll_row_into_view(row)
         else:
-            still_completed = {item.id for item in self.db.list_todos(statuses=['completed'])}
+            still_completed = self.board.completed_ids()
             for task_id, row in list(self._rows.items()):
                 if row.item.is_completed and task_id not in still_completed:
                     self._remove_row(task_id)
@@ -412,18 +457,28 @@ class FloatingTodoWindow(FramelessGlassWindow):
         if self.review_win and self.review_win.isVisible():
             self.review_win.content.refresh()
 
+    def _scroll_row_into_view(self, row):
+        """新增项直接滚进视野，不用用户自己找刚才加的那条去哪了。"""
+        self.todo_list_container.layout().activate()
+        area = self.todo_scroll
+        top = row.mapTo(self.todo_list_container, row.rect().topLeft()).y()
+        bar = area.verticalScrollBar()
+        if top < bar.value():
+            bar.setValue(top)
+        elif top + row.height() > bar.value() + area.viewport().height():
+            bar.setValue(max(bar.minimum(), top + row.height() - area.viewport().height()))
+
     def _undo_delete(self):
-        if self._undo_id:
-            self.service.undelete(self._undo_id)
+        self.board.undo_delete()
 
     def _on_add_todo(self):
         self.editing.add()
 
     def _on_inline_rename(self, task_id, text):
-        self.service.update(task_id, title=text)
+        self.board.update(task_id, title=text)
 
     def _archive_all_completed(self):
-        n = self.service.archive_completed()
+        n = self.board.archive_completed()
         if n:
             self._notify(f'已归档 {n} 项，可在归档复盘中查看。')
 
@@ -483,30 +538,43 @@ class FloatingTodoWindow(FramelessGlassWindow):
         self.set_glass_style(p, s.opacity, s.corner_radius)
         self.set_drag_locked(s.pinned_lock_pos)
         self.setStyleSheet(build_stylesheet(p))
-        for control in [self.tab_seg, self.win_controls, self.layer_drop, self.new_cat_drop, self.new_prio_drop]:
+        glass_menu(self._menu, p)
+        for control in [self.tab_seg, self.win_controls, self.input_shell, self.more_btn,
+                        self.new_cat_drop, self.new_prio_drop]:
             control.set_palette(p)
+        self.todo_list_container.set_palette(p)
         for content in (self.inline_settings, self.inline_review):
             if content:
                 content.apply_theme(p)
         for win in (self.review_win, self.settings_win):
             if win:
                 win.apply_theme(p, s.corner_radius)
-        self.date_lbl.setStyleSheet(f'color:{p.text_tertiary};font-size:11px;')
-        self.empty_label.setStyleSheet(f'color:{p.text_tertiary};padding:45px 0;')
-        self.divider.setStyleSheet(f'color:{p.text_tertiary};font-size:11px;')
+        self.title_lbl.setFont(display_font(TYPO.large_title, 700, -0.5))
+        self.date_lbl.setStyleSheet(
+            f'color:{p.text_tertiary};font-size:{px(TYPO.caption)};padding-bottom:3px;'
+        )
+        self.empty_label.setStyleSheet(
+            f'color:{p.text_tertiary};font-size:{px(TYPO.callout)};padding:48px 0;line-height:1.6;'
+        )
+        self.divider.setStyleSheet(
+            f"color: {p.text_tertiary}; font-size: {px(TYPO.caption)}; "
+            f"padding: {SPACE.md}px {SPACE.xs}px {SPACE.xs}px {SPACE.xs}px; background: transparent;"
+        )
+        self.op_label.setStyleSheet(f'color:{p.text_tertiary};font-size:{px(TYPO.caption)};')
         self.op_label.setText(f'{s.opacity:.0%}')
         self._update_layer_indicators()
 
     def _update_layer_indicators(self):
         s = self.settings
         idx = 0 if s.always_on_top else (2 if s.desktop_layer == 'below_icons' else 1)
-        self.pin_btn.setText('已置顶' if not idx else '未置顶')
-        self.layer_drop.set_current_index(idx)
         for i, action in enumerate(self._modes):
             action.setChecked(i == idx)
-        self.status_badge.setText(('● 置顶悬浮', '● 图标上方', '● 图标下方')[idx])
+        self.status_badge.setText(('置顶悬浮', '图标上方', '图标下方')[idx])
         p = self._palette
-        self.status_badge.setStyleSheet(f'color:{(p.accent,p.green,p.orange)[idx]};font-size:11px;')
+        self.status_badge.setStyleSheet(
+            f'color:{(p.accent, p.green, p.orange)[idx]};'
+            f'font-size:{px(TYPO.caption)};font-weight:600;background:transparent;'
+        )
 
     def _set_startup(self, enabled):
         launcher = self.app_root / '启动待办浮窗.vbs'
@@ -604,11 +672,6 @@ class FloatingTodoWindow(FramelessGlassWindow):
     def _toggle_topmost_quick(self):
         self._set_layer_preset(not self.settings.always_on_top, 'above_icons')
 
-    def _nudge_opacity(self, delta):
-        s = AppSettings(**vars(self.settings))
-        s.opacity = round(max(0.25, min(1., s.opacity + delta)), 2)
-        self._on_settings_updated(s)
-
     def _toggle_collapse(self, animate=True):
         if self._collapse_anim:
             self._collapse_anim.stop()
@@ -630,11 +693,11 @@ class FloatingTodoWindow(FramelessGlassWindow):
             self.setGeometry(target)
             finish()
             return
-        anim = self._collapse_anim = QPropertyAnimation(self, b'geometry')
-        anim.setDuration(220)
+        anim = self._collapse_anim = QPropertyAnimation(self, b'geometry', self)
+        anim.setDuration(motion.ms(motion.MOVE))
         anim.setStartValue(g)
         anim.setEndValue(target)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setEasingCurve(motion.CURVE)
         anim.finished.connect(finish)
         anim.start()
 
@@ -730,7 +793,7 @@ class FloatingTodoWindow(FramelessGlassWindow):
             self._notify('桌面挂载失败，已切回图标上方。')
         self._hide_desktop_mirror()
         if not self.isVisible():
-            self.fade_show(duration=165)
+            self.fade_show(duration=motion.STANDARD)
         if QApplication.platformName() == 'windows':
             self._layer_ctrl.apply_top_level(int(self.winId()), always_on_top=self.settings.always_on_top)
         self._apply_backdrop_now()
