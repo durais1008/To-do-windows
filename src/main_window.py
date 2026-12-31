@@ -139,7 +139,7 @@ class FloatingTodoWindow(FramelessGlassWindow):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(SPACE.lg, SPACE.md, SPACE.lg, SPACE.sm)
+        root.setContentsMargins(SPACE.lg, SPACE.md, SPACE.lg, SPACE.md)
         root.setSpacing(SPACE.md)
 
         # 顶栏：只放"我在哪"和一个入口。层级、置顶这些状态收进更多菜单，
@@ -179,14 +179,18 @@ class FloatingTodoWindow(FramelessGlassWindow):
 
         footer = QHBoxLayout()
         footer.setSpacing(SPACE.xs)
+        # 右下角留出缩放提示线的位置，底栏文字不要在圆角上被裁掉或与它重叠。
+        footer.setContentsMargins(0, 0, SPACE.sm, 0)
         # 底栏只放"状态"：层级状态与当前透明度。不常用的快捷按钮（透明度加减、
         # 复盘）已在设置与顶部分段里有正式入口，这里不再重复占用位置。
         self.status_badge = QLabel('')
         self.status_badge.setObjectName('FooterBadge')
+        self.status_badge.setMinimumHeight(16)
         footer.addWidget(self.status_badge)
         footer.addStretch()
         self.op_label = QLabel()
         self.op_label.setObjectName('FooterHint')
+        self.op_label.setMinimumHeight(16)
         self.op_label.setToolTip('当前背景透明度，可在设置中调整')
         footer.addWidget(self.op_label)
         body.addLayout(footer)
@@ -678,8 +682,10 @@ class FloatingTodoWindow(FramelessGlassWindow):
         g = self.geometry()
         if not self._collapsed:
             self._expanded_height = max(380, g.height())
-            self.body_widget.hide()
             self.setMinimumHeight(46)
+        else:
+            # 展开时立刻露出内容，让它随窗口一起长出来；否则会先长出一条空白壳再突然跳出内容。
+            self.body_widget.show()
         self._collapsed = not self._collapsed
         self.win_controls.set_collapsed(self._collapsed)
         target = fit_window(self, QRect(g.x(), g.y(), g.width(), 46 if self._collapsed else self._expanded_height), anchor=self)
@@ -688,6 +694,9 @@ class FloatingTodoWindow(FramelessGlassWindow):
                 self.setMinimumHeight(380)
                 self.body_widget.show()
                 self._refresh_visible_reviews()
+            else:
+                # 内容在收起过程中一直可见，缩到位后再隐藏，避免先消失再缩壳的空闪。
+                self.body_widget.hide()
             self._apply_backdrop_now()
         if not animate or not self.isVisible():
             self.setGeometry(target)

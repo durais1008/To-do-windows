@@ -850,8 +850,8 @@ class AppleDropdownButton(QPushButton):
                 painter.drawRoundedRect(rect, 8.0, 8.0)
         else:
             # Pill background
-            base_bg = QColor(44, 44, 46, 210) if p.is_dark else QColor(255, 255, 255, 200)
-            hover_bg = QColor(58, 58, 60, 232) if p.is_dark else QColor(255, 255, 255, 240)
+            base_bg = QColor(62, 62, 65, 220) if p.is_dark else QColor(255, 255, 255, 200)
+            hover_bg = QColor(76, 76, 80, 240) if p.is_dark else QColor(255, 255, 255, 240)
             fill = QColor(
                 int(base_bg.red() + (hover_bg.red() - base_bg.red()) * t),
                 int(base_bg.green() + (hover_bg.green() - base_bg.green()) * t),

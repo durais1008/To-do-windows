@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QToolTip, 
 
 from ..theme import ThemePalette, get_palette
 from ..ui import motion
+from ..ui.tokens import TYPO, px
 
 WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"]
 
@@ -337,14 +338,14 @@ class AppleCalendarWidget(QFrame):
         hdr.setSpacing(6)
 
         self.month_lbl = QLabel(f"{self._year}年 {self._month}月")
-        self.month_lbl.setStyleSheet("font-size: 13px; font-weight: 700; background: transparent;")
+        self.month_lbl.setStyleSheet(f"font-size: {px(TYPO.body)}; font-weight: 700; background: transparent;")
         hdr.addWidget(self.month_lbl)
         hdr.addStretch()
 
         self.today_btn = QPushButton("今天")
         self.today_btn.setObjectName("AccentPillBtn")
         self.today_btn.setFixedHeight(23)
-        self.today_btn.setStyleSheet("padding: 2px 9px; font-size: 11px;")
+        self.today_btn.setStyleSheet(f"padding: 2px 9px; font-size: {px(TYPO.caption)};")
         self.today_btn.clicked.connect(self.jump_to_today)
         hdr.addWidget(self.today_btn)
 
@@ -396,7 +397,7 @@ class AppleCalendarWidget(QFrame):
             f"<span style='color:{palette.green};'>●</span> 已完成 &nbsp;"
             f"<span style='color:{palette.orange};'>●</span> 有复盘笔记"
         )
-        self._legend_lbl.setStyleSheet(f"color: {palette.text_tertiary}; font-size: 10px; background: transparent;")
+        self._legend_lbl.setStyleSheet(f"color: {palette.text_tertiary}; font-size: {px(TYPO.micro)}; background: transparent;")
 
     def set_month_summary(self, summary: Dict[str, Dict[str, Any]], direction: int = 0) -> None:
         self.month_lbl.setText(f"{self._year}年 {self._month}月")

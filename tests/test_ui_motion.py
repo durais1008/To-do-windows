@@ -116,6 +116,16 @@ class StylesheetHygiene(unittest.TestCase):
         ]
         self.assertEqual(offenders, [], f'缓动曲线应统一用 motion.CURVE: {offenders}')
 
+    def test_no_hardcoded_font_sizes(self):
+        pattern = re.compile(r'font-size:\s*[0-9]')
+        offenders = [
+            f'{path.name}: {line.strip()}'
+            for path in self._sources()
+            for line in path.read_text(encoding='utf-8').splitlines()
+            if pattern.search(line)
+        ]
+        self.assertEqual(offenders, [], f'字号应引用 TYPO 令牌: {offenders}')
+
     def test_no_bounce_curve_anywhere(self):
         pattern = re.compile(r'OutBack|OutBounce|OutElastic')
         offenders = [

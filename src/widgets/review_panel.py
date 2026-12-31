@@ -292,7 +292,7 @@ class ReviewContentWidget(QWidget):
                 f"color: {palette.text_secondary}; font-size: {px(TYPO.caption)}; background: transparent;"
             )
         self.ref_saved_lbl.setStyleSheet(
-            f"color: {palette.green}; font-size: 10.5px; font-weight: 600; background: transparent;"
+            f"color: {palette.green}; font-size: {px(TYPO.micro)}; font-weight: 600; background: transparent;"
         )
         self.retry_btn.setStyleSheet(f"color: {palette.red};")
         # 行内文字自带样式，切换主题时只用已加载的分页数据重绘。
@@ -489,7 +489,7 @@ class ReviewContentWidget(QWidget):
         empty = QLabel("该时间段暂无符合条件的待办或归档记录")
         empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty.setStyleSheet(
-            f"color: {self._palette.text_tertiary}; font-size: 12.5px; padding: 32px 0; background: transparent;"
+            f"color: {self._palette.text_tertiary}; font-size: {px(TYPO.callout)}; padding: 32px 0; background: transparent;"
         )
         self.list_layout.insertWidget(0, empty)
 
@@ -497,7 +497,7 @@ class ReviewContentWidget(QWidget):
         if not previous_count:
             self._day_header = QLabel()
             self._day_header.setStyleSheet(
-                f"color: {self._palette.text_secondary}; font-size: 11px; font-weight: 700; "
+                f"color: {self._palette.text_secondary}; font-size: {px(TYPO.caption)}; font-weight: 700; "
                 "padding: 4px 4px 1px 4px; background: transparent;"
             )
             self.list_layout.insertWidget(self.list_layout.count() - 1, self._day_header)
@@ -746,7 +746,7 @@ class ReviewWindow(FramelessGlassWindow):
 
         header = QHBoxLayout()
         title = QLabel("归档与复盘中心")
-        title.setStyleSheet("font-size: 16px; font-weight: 700; background: transparent;")
+        title.setStyleSheet(f"font-size: {px(TYPO.title)}; font-weight: 700; background: transparent;")
         sub = QLabel("随时回顾每条待办的时间线、完成效率与复盘思考")
         sub.setObjectName("SubSubtitle")
         title_col = QVBoxLayout()
@@ -778,5 +778,5 @@ class ReviewWindow(FramelessGlassWindow):
         self.setStyleSheet(build_stylesheet(palette))
         self.close_btn.set_palette(palette)
         for lbl in self.findChildren(QLabel, "SubSubtitle"):
-            lbl.setStyleSheet(f"color: {palette.text_tertiary}; font-size: 11px; background: transparent;")
+            lbl.setStyleSheet(f"color: {palette.text_tertiary}; font-size: {px(TYPO.caption)}; background: transparent;")
         self.content.apply_theme(palette)

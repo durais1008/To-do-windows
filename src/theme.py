@@ -310,7 +310,7 @@ def build_stylesheet(p: ThemePalette) -> str:
         color: #FFFFFF;
         border: none;
         border-radius: 15px;
-        font-size: 16px;
+        font-size: {px(t.title)};
         font-weight: 500;
         padding-bottom: 2px;
     }}

@@ -17,10 +17,12 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QPoint, Qt
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDialog, QMenu
 
 from src import theme
+from src.ui import motion
 from src.widgets import sheets
 from src.widgets.glass_menu import glass_menu
 from src.widgets.sheets import GlassSheet, MessageSheet
@@ -105,6 +107,69 @@ class ButtonHierarchy(unittest.TestCase):
                     win.hide()
                     db.close()
                 win.deleteLater()
+
+
+class FooterAndCollapse(unittest.TestCase):
+    """主窗底栏不能被圆角/缩放提示裁切重叠；折叠动效不能空白闪一下。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+
+    def setUp(self):
+        from src.database import TodoDatabase
+        from src.main_window import FloatingTodoWindow
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = TodoDatabase(Path(self._tmp.name) / 'footer.db')
+        self.win = FloatingTodoWindow(self.db, Path(self._tmp.name))
+        self.win.show()
+        self.win.resize(392, 600)
+        for _ in range(4):
+            QApplication.processEvents()
+
+    def tearDown(self):
+        with patch('PyQt6.QtWidgets.QApplication.quit'):
+            self.win._closing = True
+            self.win._stop_background_timers()
+            self.win.hide()
+            self.db.close()
+        self.win.deleteLater()
+        QApplication.processEvents()
+        self._tmp.cleanup()
+
+    def test_footer_labels_fit_inside_rounded_window(self):
+        for label in (self.win.status_badge, self.win.op_label):
+            self.assertGreaterEqual(label.height(), 15, label.objectName())
+            bottom = label.mapTo(self.win, QPoint(0, label.height())).y()
+            self.assertLessEqual(bottom, self.win.height() - 9, label.objectName())
+        right_edge = self.win.op_label.mapTo(self.win, QPoint(self.win.op_label.width(), 0)).x()
+        # 右下角缩放提示线占最后约 13px，文字要停在它左侧。
+        self.assertLessEqual(right_edge, self.win.width() - 16)
+
+    def test_collapse_keeps_content_during_animation(self):
+        motion.motion_enabled(force=True)
+        self.win._toggle_collapse(animate=True)
+        self.assertTrue(self.win._collapsed)
+        # 收起过程中内容还在，不用“先整块消失再缩壳”
+        self.assertFalse(self.win.body_widget.isHidden())
+        QTest.qWait(motion.MOVE + 80)
+        self.assertTrue(self.win.body_widget.isHidden())
+        self.assertEqual(self.win.height(), 46)
+        # 展开一开始就露出内容，不用先长出一条空白壳
+        self.win._toggle_collapse(animate=True)
+        self.assertFalse(self.win.body_widget.isHidden())
+        QTest.qWait(motion.MOVE + 80)
+        self.assertFalse(self.win._collapsed)
+        self.assertFalse(self.win.body_widget.isHidden())
+
+    def test_collapse_without_animation_snaps(self):
+        self.win._toggle_collapse(animate=False)
+        self.assertTrue(self.win.body_widget.isHidden())
+        self.win._toggle_collapse(animate=False)
+        self.assertFalse(self.win.body_widget.isHidden())
+        self.assertFalse(self.win._collapsed)
 
 
 if __name__ == '__main__':
